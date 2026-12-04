@@ -3,7 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const playwright = require('playwright');
+const playwright = require('patchright');
+const { chromium } = playwright;
 const proxyPool = require('./proxyPool.util');
 const fpUtil = require('./fingerprint.util');
 

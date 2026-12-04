@@ -2,14 +2,13 @@
 
 const path = require('path');
 const fs = require('fs');
-const { chromium } = require('playwright');
-const proxyChain = require('proxy-chain');
+const crypto = require('crypto');
+const { chromium } = require('patchright');
 const Bot = require('../models/bot.model');
 const BotLike = require('../models/botLike.model');
 const ViewBot = require('../models/viewBot.model');
 const { normalizeCookies, hasAuthCookies } = require('../utils/cookie.util');
 const { findChromePath, vmwareArgs } = require('../utils/browser.util');
-const proxyPool = require('../utils/proxyPool.util');
 const {
   buildFingerprint,
   contextOptionsFromFp,
@@ -18,35 +17,25 @@ const {
   clientHintHeaders,
   initScriptPayload,
   simulateHumanBehavior,
+  humanClick,
+  humanScroll,
 } = require('../utils/fingerprint.util');
+const { adPolicy, midRollTargets } = require('../utils/adPolicy.util');
+const proton = require('../utils/proton.util');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const navTimeout = () => parseInt(process.env.NAV_TIMEOUT_MS || '45000', 10) || 45000;
+const actionTimeout = () => parseInt(process.env.ACTION_TIMEOUT_MS || '25000', 10) || 25000;
 
-const EXHAUSTED_PROXIES = new Set();
-
-function proxyKey(p) {
-  if (!p) return '';
-  return `${p.server}|${p.username || ''}`;
-}
-
-function isUnlimitedTurboActive() {
-  const list = Array.isArray(proxyPool.proxies) ? proxyPool.proxies : [];
-  const active = list.filter((p) => !EXHAUSTED_PROXIES.has(proxyKey(p)));
-  return active.length > 0 && !!active[0].unlimitedHourly;
-}
-
-function buildAuthProxyUrl(proxyObj, sessionSalt = '') {
-  if (!proxyObj || !proxyObj.server) return null;
-  if (!proxyObj.username) return proxyObj.server;
-  const u = new URL(proxyObj.server);
-  let user = proxyObj.username;
-  if (sessionSalt && user.startsWith('customer-') && !user.includes('-sessid-')) {
-    const cleanSess = String(sessionSalt).replace(/[^a-zA-Z0-9]/g, '').slice(0, 12);
-    if (cleanSess) user = `${user}-sessid-${cleanSess}`;
-  }
-  u.username = encodeURIComponent(user);
-  u.password = encodeURIComponent(proxyObj.password || '');
-  return u.toString();
+function seededRng(seedStr) {
+  let h = crypto.createHash('sha256').update(String(seedStr)).digest();
+  let i = 0;
+  return () => {
+    if (i + 4 > h.length) h = crypto.createHash('sha256').update(h).digest();
+    const v = h.readUInt32BE(i) / 0xffffffff;
+    i += 4;
+    return v;
+  };
 }
 
 function getBotConcurrency(totalBots) {
@@ -80,13 +69,6 @@ async function runWithConcurrency(items, concurrency, workerFn) {
   const n = Math.min(Math.max(1, concurrency), items.length);
   await Promise.all(Array.from({ length: n }, () => worker()));
   return results;
-}
-
-function navTimeout() {
-  return parseInt(process.env.NAV_TIMEOUT_MS || '45000', 10) || 45000;
-}
-function actionTimeout() {
-  return parseInt(process.env.ACTION_TIMEOUT_MS || '25000', 10) || 25000;
 }
 
 const DEFAULT_COMMENTS = [
@@ -123,10 +105,7 @@ function profileDir(botName) {
   return dir;
 }
 
-function viewProfileName(index1Based) {
-  const n = Math.max(1, parseInt(index1Based, 10) || 1);
-  return `view_bot_${String(n).padStart(4, '0')}`;
-}
+const viewProfileName = (n) => `view_bot_${String(Math.max(1, parseInt(n, 10) || 1)).padStart(6, '0')}`;
 
 const VIEW_COOLDOWN_MS = () => {
   const h = parseInt(process.env.VIEW_COOLDOWN_HOURS || '72', 10);
@@ -156,7 +135,7 @@ function saveViewCooldown(profileName, data) {
 function isViewProfileOnCooldown(profileName, videoId) {
   if (!videoId) return false;
   const ts = loadViewCooldown(profileName)[videoId];
-  return ts ? Date.now() - Number(ts) < VIEW_COOLDOWN_MS() : false;
+  return !!ts && Date.now() - ts < VIEW_COOLDOWN_MS();
 }
 
 function markViewProfileWatched(profileName, videoId) {
@@ -181,24 +160,62 @@ function extractYoutubeVideoId(url) {
   }
 }
 
-function pickGuestViewProfiles(count, videoId) {
+async function pickGuestViewProfiles(count, videoId) {
   const need = Math.max(1, parseInt(count, 10) || 1);
-  const maxPool = Math.max(need, parseInt(process.env.VIEW_PROFILE_POOL_MAX || '100000', 10) || 100000);
-  const picked = [];
-  let idx = 1;
-  while (picked.length < need && idx <= maxPool) {
+  const total = Math.max(need * 3, parseInt(process.env.VIEW_PROFILE_POOL_MAX || '100000', 10) || 100000);
+  const picked = new Map();
+  let guard = 0;
+
+  while (picked.size < need && guard < need * 40) {
+    guard++;
+    const idx = 1 + Math.floor(Math.random() * total);
     const name = viewProfileName(idx);
-    profileDir(name);
-    if (!isViewProfileOnCooldown(name, videoId)) picked.push(name);
-    idx++;
+    if (picked.has(name)) continue;
+    if (isViewProfileOnCooldown(name, videoId)) continue;
+
+    const db = await ViewBot.findOne({ profileName: name })
+      .select('profileName warmed sessionExpired')
+      .lean()
+      .catch(() => null);
+    if (db && db.sessionExpired) continue;
+
+    const dir = profileDir(name);
+    const isWarmed = !!(db && db.warmed) || fs.existsSync(path.join(dir, '.warmed_ok.json'));
+    picked.set(name, { name, warmed: isWarmed });
   }
-  while (picked.length < need && idx <= maxPool + need) {
-    const name = viewProfileName(idx);
-    profileDir(name);
-    picked.push(name);
-    idx++;
-  }
-  return picked;
+
+  return [...picked.values()]
+    .sort((a, b) => Number(b.warmed) - Number(a.warmed))
+    .map((p) => p.name);
+}
+
+async function persistProfile(profileName, context, extra = {}, incTotalViews = false) {
+  const dir = profileDir(profileName);
+  let cookies = [];
+  try {
+    cookies = normalizeCookies((await context?.cookies?.()) || []);
+  } catch (_) {}
+
+  try {
+    if (cookies.length) {
+      fs.writeFileSync(path.join(dir, 'cookies.json'), JSON.stringify(cookies));
+    }
+  } catch (_) {}
+
+  try {
+    const updateDoc = {
+      $set: {
+        ...(cookies.length ? { cookies, cookieCount: cookies.length } : {}),
+        ...extra,
+        updatedAt: new Date(),
+      },
+      $setOnInsert: { createdAt: new Date() },
+    };
+    if (incTotalViews) {
+      updateDoc.$inc = { totalViews: 1 };
+    }
+    await ViewBot.findOneAndUpdate({ profileName }, updateDoc, { upsert: true });
+  } catch (_) {}
 }
 
 function normalizeCommentList(comments) {
@@ -213,52 +230,108 @@ function pickRandomComment(comments) {
   return list[Math.floor(Math.random() * list.length)];
 }
 
-class BotService {
-  /**
-   * Safe Bandwidth Optimizer:
-   * Blocks ONLY storyboard sprites (i.ytimg.com/sb/) & fonts (~55% data saved)
-   * Never touches YouTube telemetry (/api/stats/watchtime, qoe, playback) or audio/video!
-   */
-  async _enableSafeDataSaver(context) {
-    if (process.env.DISABLE_DATA_SAVER === 'true') return;
-    try {
-      await context.route('**/*', (route) => {
-        const req = route.request();
-        const url = req.url();
-        const type = req.resourceType();
+async function watchAd(page, policy, label) {
+  const started = Date.now();
+  let sawAd = false;
+  let skipClicked = false;
+  const deadline = started + 40000;
 
-        if (type === 'font' || url.includes('i.ytimg.com/sb/')) {
-          return route.abort().catch(() => {});
+  while (Date.now() < deadline) {
+    const state = await page
+      .evaluate(() => {
+        const showing = !!document.querySelector('.ad-showing, .ytp-ad-player-overlay');
+        const skipBtn = document.querySelector(
+          '.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button'
+        );
+        return { showing, skipReady: !!(skipBtn && skipBtn.offsetParent) };
+      })
+      .catch(() => ({ showing: false, skipReady: false }));
+
+    if (state.showing) sawAd = true;
+
+    if (state.skipReady && !skipClicked) {
+      const elapsed = (Date.now() - started) / 1000;
+      const wantSkip =
+        policy.mode === 'skip_after' ? elapsed >= policy.secs
+        : policy.mode === 'watch' ? elapsed >= policy.secs
+        : false;
+
+      if (wantSkip) {
+        await page
+          .evaluate(() => {
+            const b = document.querySelector(
+              '.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button'
+            );
+            if (b) b.click();
+          })
+          .catch(() => {});
+        skipClicked = true;
+      }
+    }
+
+    if (policy.mode === 'click' && state.showing && !skipClicked) {
+      const box = await page
+        .locator('.ytp-ad-player-overlay-layout, .video-ads')
+        .first()
+        .boundingBox()
+        .catch(() => null);
+      if (box) {
+        await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2).catch(() => {});
+        skipClicked = true;
+        await sleep(policy.dwell * 1000);
+        if (page.context().pages().length > 1) {
+          const extra = page.context().pages().slice(-1)[0];
+          await extra.close().catch(() => {});
         }
-        return route.continue().catch(() => {});
-      });
-    } catch (_) {}
-  }
-
-  async _getReusableProxy(profileName, forLogin = false, skipOffset = 0) {
-    if (process.env.DISABLE_PROXY === 'true') return null;
-    if (forLogin && process.env.LOGIN_USE_PROXY === 'false') return null;
-
-    if (proxyPool.proxies.length === 0) {
-      await proxyPool.scrapeAndHarvest(500, 150);
+      }
     }
-    if (!proxyPool.proxies.length) return null;
 
-    const activeList = proxyPool.proxies.filter((p) => !EXHAUSTED_PROXIES.has(proxyKey(p)));
-    const pool = activeList.length > 0 ? activeList : proxyPool.proxies;
-    return pool[Math.abs(skipOffset) % pool.length];
+    if (!state.showing && sawAd) break;
+    if (!state.showing && !sawAd && Date.now() - started > 12000) break;
+
+    await sleep(600);
   }
 
-  _markProxyExhausted(proxyObj, reason = '') {
-    if (!proxyObj) return;
-    const key = proxyKey(proxyObj);
-    if (!EXHAUSTED_PROXIES.has(key)) {
-      EXHAUSTED_PROXIES.add(key);
-      console.warn(`[PROXY-FAILOVER] Switched off exhausted proxy: ${proxyObj.username || proxyObj.server} (${reason})`);
-    }
+  const secs = Math.round((Date.now() - started) / 1000);
+  console.log(`[${label}] AD ${sawAd ? 'shown' : 'none'} ${secs}s mode=${policy.mode}`);
+  return { sawAd, secs };
+}
+
+function buildQueryVariants(title, channelName, handle) {
+  const clean = (s) =>
+    String(s || '')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const words = clean(title)
+    .split(' ')
+    .filter((w) => w.length > 1);
+  const ch = clean(channelName);
+  const h = handle ? (handle.startsWith('@') ? handle : `@${handle}`) : '';
+  const out = [];
+
+  if (h) out.push({ route: 'search_handle', q: h });
+  if (ch) out.push({ route: 'search_channel', q: ch });
+  if (words.length >= 2) {
+    const i = Math.floor(Math.random() * (words.length - 1));
+    out.push({ route: 'search_2w', q: `${words[i]} ${words[i + 1]}` });
+  }
+  if (words.length >= 3) {
+    const s = Math.floor(Math.random() * (words.length - 2));
+    out.push({ route: 'search_3w', q: words.slice(s, s + 3).join(' ') });
+  }
+  if (words.length && ch) out.push({ route: 'search_title_channel', q: `${words[0]} ${ch}` });
+  if (words.length) out.push({ route: 'search_partial', q: words.slice(0, 2).join(' ') });
+
+  return out.filter((x) => x.q).sort(() => Math.random() - 0.5);
+}
+
+class BotService {
+  async _enableSafeDataSaver(context) {
+    return;
   }
 
-  async _launchWithProfile(botName, { headless = false, forLogin = false } = {}) {
+  async _launchWithProfile(botName, { headless = false, forLogin = false, country = 'US' } = {}) {
     const userDataDir = profileDir(botName);
     const chromePath = findChromePath();
     const { args: baseArgs, width, height, lowMem } = vmwareArgs();
@@ -279,9 +352,8 @@ class BotService {
 
     if (!headless && !lowMem) args.push('--start-maximized');
 
-    const selectedProxy = await this._getReusableProxy(botName, forLogin);
     const fpLowMem = lowMem || process.env.LOW_MEMORY === 'true' || process.env.VMWARE === 'true';
-    const fp = buildFingerprint(botName, { lowMem: fpLowMem, browserBrand: 'Google Chrome', proxyGeo: selectedProxy });
+    const fp = buildFingerprint(botName, { lowMem: fpLowMem, browserBrand: 'Google Chrome', country });
     logFingerprint(fp);
     const fpOpts = contextOptionsFromFp(fp);
 
@@ -296,35 +368,12 @@ class BotService {
     if (chromePath) launchOpts.executablePath = chromePath;
     else if (forLogin && process.env.USE_CHANNEL_CHROME !== 'false') launchOpts.channel = 'chrome';
 
-    let localAnonymizedUrl = null;
-    if (selectedProxy) {
-      const rawUrl = buildAuthProxyUrl(selectedProxy);
-      localAnonymizedUrl = await proxyChain.anonymizeProxy(rawUrl);
-      launchOpts.proxy = { server: localAnonymizedUrl };
-    }
-
-    let context;
-    try {
-      context = await chromium.launchPersistentContext(userDataDir, launchOpts);
-    } catch (launchErr) {
-      if (localAnonymizedUrl) {
-        await proxyChain.closeAnonymizedProxy(localAnonymizedUrl, true).catch(() => {});
-        localAnonymizedUrl = null;
-      }
-      if (selectedProxy) {
-        this._markProxyExhausted(selectedProxy, launchErr.message);
-        delete launchOpts.proxy;
-        context = await chromium.launchPersistentContext(userDataDir, launchOpts);
-      } else {
-        throw launchErr;
-      }
-    }
-
-    await context.addInitScript(fingerprintInitScript(fp), initScriptPayload(fp));
+    const context = await chromium.launchPersistentContext(userDataDir, launchOpts);
+    await context.addInitScript(fingerprintInitScript(initScriptPayload(fp)));
     await context.setExtraHTTPHeaders(clientHintHeaders(fp)).catch(() => {});
 
     const page = context.pages()[0] || (await context.newPage());
-    return { browser: context, context, page, fingerprint: fp, proxyObj: selectedProxy, localAnonymizedUrl };
+    return { browser: context, context, page, fingerprint: fp, userDataDir };
   }
 
   async _isLoggedIn(page) {
@@ -353,19 +402,28 @@ class BotService {
 
   async _dismissBanners(page) {
     try {
-      if (page.url().includes('consent.youtube.com') || page.url().includes('consent.google.com')) {
-        const acceptBtn = page
-          .locator('form[action*="consent"] button, button[aria-label*="Accept"], button:has-text("Accept all"), button:has-text("Reject all")')
-          .first();
-        if (await acceptBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
-          await acceptBtn.click({ timeout: 4000 }).catch(() => {});
-          await sleep(2000);
-          return;
+      if (/consent\.(youtube|google)\.com/.test(page.url())) {
+        const all = page.locator('button:has-text("Accept all"), button[aria-label*="Accept all"]').first();
+        if (await all.isVisible({ timeout: 4000 }).catch(() => false)) {
+          await all.click().catch(() => {});
+          await sleep(1800);
+        } else {
+          const any = page.locator('button[aria-label*="Accept"]').first();
+          if (await any.isVisible({ timeout: 2500 }).catch(() => false)) {
+            await any.click().catch(() => {});
+            await sleep(1500);
+          }
         }
+        await page
+          .evaluate(() => {
+            document.cookie = 'SOCS=CAI; domain=.youtube.com; path=/; max-age=31536000';
+          })
+          .catch(() => {});
+        return;
       }
 
       await page.evaluate(() => {
-        const texts = ['Got it', 'Accept all', 'Reject all', 'I agree', 'Accept', 'Dismiss', 'No thanks'];
+        const texts = ['Got it', 'Accept all', 'I agree', 'Accept', 'Dismiss', 'No thanks'];
         const candidates = [...document.querySelectorAll('button, yt-button-shape button, tp-yt-paper-button')];
         for (const t of texts) {
           const btn = candidates.find(
@@ -414,112 +472,7 @@ class BotService {
   }
 
   async _forceLowestQuality(page) {
-    try {
-      await page.evaluate(() => {
-        const player = document.getElementById('movie_player');
-        if (player && typeof player.setPlaybackQualityRange === 'function') {
-          player.setPlaybackQualityRange('medium', 'medium');
-          player.setPlaybackQuality('medium');
-        }
-      });
-    } catch (_) {}
-  }
-
-  /**
-   * Realistic Multi-Source Organic Discovery + 100% Exact Video-ID Lock:
-   * - 55% YouTube Search (warms up YouTube homepage, searches title+channel, clicks exact videoId)
-   * - 25% Google Search Referrer (simulates organic click from google.com search results)
-   * - 20% YouTube Home/Browse Feed (warms up YouTube feed, enters exact videoId)
-   * - Final URL Check guarantees 100% lock on your ordered videoId
-   */
-  async _navigateToExactVideo(page, { videoId, videoTitle, cleanWatchUrl, profileName, turboMode = false }) {
-    const encodedQuery = encodeURIComponent(videoTitle || videoId || '');
-    const ytSearchReferer = encodedQuery
-      ? `https://www.youtube.com/results?search_query=${encodedQuery}`
-      : 'https://www.youtube.com/';
-    const googleReferer = encodedQuery
-      ? `https://www.google.com/search?q=${encodedQuery}+youtube`
-      : 'https://www.google.com/';
-
-    const roll = Math.random();
-    let mode = 'youtube-search';
-
-    if ((turboMode || roll < 0.55) && videoId && videoTitle && videoTitle !== videoId) {
-      try {
-        console.log(`[VIEWS] ${profileName} [YouTube Search] Warming up & searching exact video [${videoId}]`);
-        await page.goto('https://www.youtube.com/', {
-          waitUntil: 'domcontentloaded',
-          timeout: navTimeout(),
-        });
-        await sleep(turboMode ? 1000 : 1800 + Math.floor(Math.random() * 1000));
-        await this._dismissBanners(page).catch(() => {});
-
-        if (!turboMode) {
-          await page.evaluate(() => window.scrollBy({ top: 220, behavior: 'smooth' })).catch(() => {});
-          await sleep(700);
-          await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'smooth' })).catch(() => {});
-          await sleep(400);
-        }
-
-        const searchInput = page.locator('input#search, input[name="search_query"]').first();
-        await searchInput.waitFor({ state: 'visible', timeout: 8000 });
-        await searchInput.click({ timeout: 3000 });
-        await searchInput.fill('');
-        await searchInput.type(videoTitle, { delay: turboMode ? 20 : 35 + Math.floor(Math.random() * 25) });
-        await sleep(400);
-        await page.keyboard.press('Enter');
-
-        const exactLink = page.locator(`a[href*="/watch?v=${videoId}"], a[href*="/shorts/${videoId}"]`).first();
-        await exactLink.waitFor({ state: 'visible', timeout: 9000 });
-        await sleep(turboMode ? 350 : 650 + Math.floor(Math.random() * 500));
-        await exactLink.click({ timeout: 5000 });
-        await sleep(1600);
-        mode = 'youtube-search';
-      } catch (_) {
-        await page.goto(cleanWatchUrl, {
-          waitUntil: 'domcontentloaded',
-          referer: ytSearchReferer,
-          timeout: navTimeout(),
-        });
-        mode = 'yt-search-referer';
-      }
-    } else if (roll < 0.80) {
-      console.log(`[VIEWS] ${profileName} [Google Organic] Opening exact video [${videoId}]`);
-      await page.goto(cleanWatchUrl, {
-        waitUntil: 'domcontentloaded',
-        referer: googleReferer,
-        timeout: navTimeout(),
-      });
-      mode = 'google-organic';
-    } else {
-      console.log(`[VIEWS] ${profileName} [YouTube Browse] Warming up feed & opening exact video [${videoId}]`);
-      await page.goto('https://www.youtube.com/', {
-        waitUntil: 'domcontentloaded',
-        timeout: navTimeout(),
-      }).catch(() => {});
-      await sleep(1600 + Math.floor(Math.random() * 900));
-      await this._dismissBanners(page).catch(() => {});
-      await page.evaluate(() => window.scrollBy({ top: 280, behavior: 'smooth' })).catch(() => {});
-      await sleep(800);
-      await page.goto(cleanWatchUrl, {
-        waitUntil: 'domcontentloaded',
-        referer: 'https://www.youtube.com/',
-        timeout: navTimeout(),
-      });
-      mode = 'youtube-browse';
-    }
-
-    if (videoId && !page.url().includes(videoId)) {
-      await page.goto(cleanWatchUrl, {
-        waitUntil: 'domcontentloaded',
-        referer: ytSearchReferer,
-        timeout: navTimeout(),
-      });
-      mode = 'enforced-exact-url';
-    }
-
-    console.log(`[VIEWS] ${profileName} ✅ Locked on exact video [${videoId}] via ${mode}`);
-    return mode;
+    return;
   }
 
   async _clickGoogleNext(page) {
@@ -560,7 +513,12 @@ class BotService {
     const password = opts.password || '';
     if (!(email && password)) return this._registerManualCloseToSave(botName);
 
-    const { browser, page, localAnonymizedUrl } = await this._launchWithProfile(botName, { headless: false, forLogin: true });
+    const lease = await proton.lease(botName, 'signup');
+    const { browser, page } = await this._launchWithProfile(botName, {
+      headless: false,
+      forLogin: true,
+      country: lease.country,
+    });
     try {
       await this._autoGoogleLogin(page, botName, email, password);
       const cookies = normalizeCookies(await this._getCookies(browser));
@@ -574,34 +532,46 @@ class BotService {
       } else {
         bot = await Bot.create({ botName, cookies });
       }
+      await persistProfile(botName, browser, { lastCountry: lease.country, lastIp: lease.ip });
       return bot;
     } finally {
       await browser.close().catch(() => {});
-      if (localAnonymizedUrl) await proxyChain.closeAnonymizedProxy(localAnonymizedUrl, true).catch(() => {});
+      proton.release(lease.slotIdx);
     }
   }
 
   async _registerManualCloseToSave(botName) {
-    const { browser, page, localAnonymizedUrl } = await this._launchWithProfile(botName, { headless: false, forLogin: true });
-    await page.goto('about:blank').catch(() => {});
-    await new Promise((resolve) => browser.on('close', resolve));
-    if (localAnonymizedUrl) await proxyChain.closeAnonymizedProxy(localAnonymizedUrl, true).catch(() => {});
+    const lease = await proton.lease(botName, 'signup');
+    const { browser, page } = await this._launchWithProfile(botName, {
+      headless: false,
+      forLogin: true,
+      country: lease.country,
+    });
+    try {
+      await page.goto('about:blank').catch(() => {});
+      await new Promise((resolve) => browser.on('close', resolve));
 
-    const { browser: browser2, localAnonymizedUrl: local2 } = await this._launchWithProfile(botName, { headless: true, forLogin: true });
-    const cookies = normalizeCookies(await this._getCookies(browser2));
-    await browser2.close().catch(() => {});
-    if (local2) await proxyChain.closeAnonymizedProxy(local2, true).catch(() => {});
+      const { browser: browser2 } = await this._launchWithProfile(botName, {
+        headless: true,
+        forLogin: true,
+        country: lease.country,
+      });
+      const cookies = normalizeCookies(await this._getCookies(browser2));
+      await browser2.close().catch(() => {});
 
-    if (!hasAuthCookies(cookies)) throw new Error('No YouTube auth cookies found.');
-    let bot = await Bot.findOne({ botName });
-    if (bot) {
-      bot.cookies = cookies;
-      bot.updatedAt = new Date();
-      await bot.save();
-    } else {
-      bot = await Bot.create({ botName, cookies });
+      if (!hasAuthCookies(cookies)) throw new Error('No YouTube auth cookies found.');
+      let bot = await Bot.findOne({ botName });
+      if (bot) {
+        bot.cookies = cookies;
+        bot.updatedAt = new Date();
+        await bot.save();
+      } else {
+        bot = await Bot.create({ botName, cookies });
+      }
+      return bot;
+    } finally {
+      proton.release(lease.slotIdx);
     }
-    return bot;
   }
 
   async registerBotsFromCsv(csvText) {
@@ -621,36 +591,493 @@ class BotService {
     return results;
   }
 
-  async refreshBotLogin(botName) {
-    return this.registerAndLoginBot(botName);
-  }
-
-  async importBotFromCookies(botName, cookiesRaw) {
-    const list = typeof cookiesRaw === 'string' ? JSON.parse(cookiesRaw) : cookiesRaw;
-    const cookies = normalizeCookies(list);
-    if (!hasAuthCookies(cookies)) throw new Error('No YouTube auth cookies found.');
-    let bot = await Bot.findOne({ botName });
-    if (bot) {
-      bot.cookies = cookies;
-      bot.updatedAt = new Date();
-      await bot.save();
-    } else {
-      bot = await Bot.create({ botName, cookies });
+  async _typeQuery(page, q, fp) {
+    const input = page.locator('input#search, yt-searchbox input[name="search_query"]').first();
+    if (!(await input.isVisible({ timeout: 4000 }).catch(() => false))) {
+      await page
+        .locator('button#search-icon-legacy, button[aria-label="Search"]')
+        .first()
+        .click({ timeout: 3000 })
+        .catch(() => {});
+      await sleep(500);
     }
-    return bot;
-  }
+    if (!(await input.isVisible({ timeout: 4000 }).catch(() => false))) return false;
 
-  async importBotsFromCookiesBulk(payload) {
-    const items = Array.isArray(payload) ? payload : payload.bots || [];
-    const results = { ok: [], failed: [] };
-    for (const row of items) {
-      try {
-        const bot = await this.importBotFromCookies(row.botName, row.cookies);
-        results.ok.push({ botName: bot.botName });
-      } catch (e) {
-        results.failed.push({ botName: row.botName, error: e.message });
+    await humanClick(page, input, fp);
+    await page.keyboard.press('Control+A').catch(() => {});
+    await page.keyboard.press('Backspace').catch(() => {});
+
+    for (const ch of q) {
+      await page.keyboard.type(ch, { delay: 35 + Math.random() * 80 });
+      if (Math.random() < (fp?.typoChance || 0)) {
+        await page.keyboard.type('x');
+        await sleep(90 + Math.random() * 160);
+        await page.keyboard.press('Backspace');
       }
     }
+
+    await sleep(250 + Math.random() * 400);
+    await page.keyboard.press('Enter');
+    await page
+      .waitForSelector('ytd-video-renderer, yt-lockup-view-model, a[href*="/watch?v="]', {
+        timeout: actionTimeout(),
+      })
+      .catch(() => {});
+    await sleep(900 + Math.random() * 900);
+    return true;
+  }
+
+  async _clickTargetVideo(page, videoId, fp) {
+    for (let s = 0; s < 9; s++) {
+      const loc = page.locator(`a[href*="v=${videoId}"]`).first();
+      if (await loc.isVisible({ timeout: 1200 }).catch(() => false)) {
+        await humanClick(page, loc, fp);
+        await page.waitForSelector('video, #movie_player', { timeout: actionTimeout() }).catch(() => {});
+        return true;
+      }
+      await humanScroll(page, 400 + Math.random() * 500);
+      await sleep(600 + Math.random() * 700);
+    }
+    return false;
+  }
+
+  async _openChannelThenVideos(page, channelName, handle, videoId, fp) {
+    const selector = handle
+      ? `a[href*="/${handle.replace(/^@/, '@')}"]`
+      : 'a#channel-name, a.ytd-channel-name';
+
+    const loc = page.locator(selector).first();
+    if (await loc.isVisible({ timeout: 2500 }).catch(() => false)) {
+      await humanClick(page, loc, fp);
+    } else if (channelName) {
+      const alt = page.locator(`a:has-text("${channelName}")`).first();
+      if (await alt.isVisible({ timeout: 2000 }).catch(() => false)) {
+        await humanClick(page, alt, fp);
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
+
+    await sleep(2500 + Math.random() * 2000);
+    const tab = page.locator('a[href$="/videos"], tp-yt-paper-tab:has-text("Videos")').first();
+    if (await tab.isVisible({ timeout: 3000 }).catch(() => false)) {
+      await humanClick(page, tab, fp);
+      await sleep(1800 + Math.random() * 1200);
+    }
+
+    return this._clickTargetVideo(page, videoId, fp);
+  }
+
+  async _navigateTrusted(page, { videoId, title, channelName, handle }, fp) {
+    if (!videoId) throw new Error('Missing target videoId for Search/Channel navigation');
+    const variants = buildQueryVariants(title, channelName, handle);
+
+    await page.goto('https://www.youtube.com/', { waitUntil: 'domcontentloaded', timeout: navTimeout() });
+    await sleep(900 + Math.random() * 900);
+    await this._dismissBanners(page);
+    await humanScroll(page, 200 + Math.random() * 400);
+
+    for (const v of variants) {
+      const ok = await this._typeQuery(page, v.q, fp);
+      if (!ok) continue;
+
+      if (await this._clickTargetVideo(page, videoId, fp)) {
+        return `search:${v.route}`;
+      }
+      if (await this._openChannelThenVideos(page, channelName, handle, videoId, fp)) {
+        return `channel_via_${v.route}`;
+      }
+
+      await page.goto('https://www.youtube.com/', { waitUntil: 'domcontentloaded', timeout: navTimeout() }).catch(() => {});
+      await sleep(700 + Math.random() * 600);
+    }
+
+    return null;
+  }
+
+  async _watchVideo(page, botName, opts = {}) {
+    const watchHours = !!opts.watchHours;
+    const viewOnly = !!opts.viewOnly;
+    const countAsView = viewOnly || watchHours;
+    const fp = opts.fp || {};
+    const targetVolume = fp.volumeLevel || Number((0.25 + Math.random() * 0.75).toFixed(2));
+    let targetSec = opts.targetSec || 90;
+
+    const getPlayerCtx = () => page.frames().find((f) => f.url().includes('youtube.com/embed/')) || page;
+
+    await page.locator('#movie_player').first().scrollIntoViewIfNeeded({ timeout: 6000 }).catch(() => {});
+    await sleep(400 + Math.random() * 700);
+
+    await getPlayerCtx()
+      .evaluate((vol) => {
+        const v = document.querySelector('video');
+        if (!v) return;
+        v.muted = false;
+        v.volume = vol;
+        if (v.paused) {
+          v.play().catch(() => {
+            v.muted = true;
+            v.play().catch(() => {});
+          });
+        }
+      }, targetVolume)
+      .catch(() => {});
+
+    const policy = adPolicy(seededRng(`${fp.seed || botName}|ad|${Date.now()}`));
+    await sleep(1500);
+    const adResult = await watchAd(page, policy, botName);
+    let totalAdSecs = adResult.secs || 0;
+    let anyAdShown = !!adResult.sawAd;
+
+    const dur = await getPlayerCtx()
+      .evaluate(() => {
+        const v = document.querySelector('video');
+        return v && isFinite(v.duration) ? v.duration : 0;
+      })
+      .catch(() => 0);
+
+    const mids = midRollTargets(dur);
+    if (mids.length) {
+      const nextMid = mids.find((m) => m > targetSec);
+      if (nextMid) targetSec = Math.min(nextMid + 3, Math.max(targetSec, dur - 2));
+    }
+
+    let maxPlayed = 0;
+    const wall = Date.now() + (targetSec + 40) * 1000;
+    let step = 0;
+    const pauseAt = 8 + Math.floor(Math.random() * 14);
+    const seekAt = 10 + Math.floor(Math.random() * 12);
+    const scrollAt = 7 + Math.floor(Math.random() * 10);
+    let paused = false;
+
+    while (maxPlayed < targetSec && Date.now() < wall) {
+      step++;
+      if (page.isClosed()) {
+        throw new Error('Target page or context closed during playback');
+      }
+
+      if (step % 2 === 0) {
+        const showing = await page
+          .evaluate(() => !!document.querySelector('.ad-showing'))
+          .catch(() => false);
+        if (showing) {
+          const midAd = await watchAd(page, policy, botName);
+          if (midAd.sawAd) anyAdShown = true;
+          totalAdSecs += midAd.secs || 0;
+        }
+      }
+
+      const cur = await getPlayerCtx()
+        .evaluate((vol) => {
+          const v = document.querySelector('video');
+          if (!v) return 0;
+          if (v.muted) {
+            v.muted = false;
+            v.volume = vol;
+          }
+          if (v.paused && !v.ended) v.play().catch(() => {});
+          return v.currentTime;
+        }, targetVolume)
+        .catch(() => 0);
+      if (cur > maxPlayed) maxPlayed = cur;
+
+      if (step % 3 === 0) {
+        await page.mouse
+          .move(120 + Math.random() * 900, 120 + Math.random() * 400, { steps: 5 })
+          .catch(() => {});
+      }
+      if (fp.doPause && !paused && step >= pauseAt && maxPlayed >= 15) {
+        paused = true;
+        await page.keyboard.press('k').catch(() => {});
+        await sleep(1100 + Math.random() * 1900);
+        await page.keyboard.press('k').catch(() => {});
+      }
+      if (fp.doSeek && step === seekAt) {
+        await page.keyboard.press('ArrowRight').catch(() => {});
+      }
+      if (fp.doScrollComments && step === scrollAt) {
+        await humanScroll(page, 300 + Math.random() * 400);
+      }
+
+      await sleep(1400 + Math.random() * 400);
+    }
+
+    console.log(`[${botName}] watched ${maxPlayed.toFixed(1)}s | adShown=${anyAdShown} (${totalAdSecs}s)`);
+
+    if (countAsView && maxPlayed < 45) {
+      throw new Error(`short watch ${maxPlayed.toFixed(1)}s`);
+    }
+
+    return { seconds: Math.round(maxPlayed), adShown: anyAdShown, adSeconds: totalAdSecs };
+  }
+// protonvpn use krva mate
+  // async _performView(videoUrl, { profileName, videoId, title, channelName, handle }) {
+  //   const result = {
+  //     botName: profileName,
+  //     success: false,
+  //     watchedSeconds: 0,
+  //     adShown: false,
+  //     adSeconds: 0,
+  //     error: null,
+  //     route: null,
+  //   };
+
+  //   let lease = null;
+  //   let context = null;
+
+  //   try {
+  //     lease = await proton.lease(profileName, videoId);
+  //     process.env.YT_PROXY_IFACE = lease.iface;
+
+  //     const launched = await this._launchWithProfile(profileName, {
+  //       headless: process.env.HEADLESS === 'true',
+  //       country: lease.country,
+  //     });
+  //     context = launched.context;
+  //     const { page, fingerprint: fp, userDataDir } = launched;
+
+  //     const warmMarker = path.join(userDataDir, '.warmed_ok.json');
+  //     if (!fs.existsSync(warmMarker)) {
+  //       await page
+  //         .goto('https://www.youtube.com/', { waitUntil: 'domcontentloaded', timeout: navTimeout() })
+  //         .catch(() => {});
+  //       await sleep(2500 + Math.random() * 3000);
+  //       await this._dismissBanners(page);
+  //       await humanScroll(page, 400 + Math.random() * 500);
+  //       await sleep(3000 + Math.random() * 4000);
+  //       fs.writeFileSync(warmMarker, JSON.stringify({ at: Date.now() }));
+  //       await persistProfile(profileName, context, { warmed: true, warmedAt: new Date() });
+  //     }
+
+  //     const route = await this._navigateTrusted(page, { videoId, title, channelName, handle }, fp);
+  //     if (!route) throw new Error('not reachable via trusted route');
+  //     result.route = route;
+
+  //     await this._dismissBanners(page);
+  //     await simulateHumanBehavior(page, fp);
+  //     await sleep(1200 + Math.random() * 1500);
+
+  //     const dur = await page
+  //       .evaluate(() => {
+  //         const v = document.querySelector('video');
+  //         return v && isFinite(v.duration) ? v.duration : 0;
+  //       })
+  //       .catch(() => 0);
+
+  //     const min = parseInt(process.env.VIEW_WATCH_TIME_MIN || '75', 10) || 75;
+  //     const maxS = parseInt(process.env.VIEW_WATCH_TIME_MAX || '200', 10) || 200;
+  //     let target = min + Math.floor(Math.random() * (maxS - min + 1));
+  //     if (dur > 20 && dur < 90) {
+  //       target = Math.max(35, Math.floor(dur * (0.6 + Math.random() * 0.3)));
+  //     }
+
+  //     const watched = await this._watchVideo(page, profileName, {
+  //       viewOnly: true,
+  //       watchHours: false,
+  //       targetSec: target,
+  //       fp,
+  //     });
+  //     result.watchedSeconds = watched.seconds;
+  //     result.adShown = watched.adShown;
+  //     result.adSeconds = watched.adSeconds;
+
+  //     if (Math.random() < 0.75) {
+  //       const next = page.locator('a[href*="/watch?v="]').nth(1 + Math.floor(Math.random() * 6));
+  //       if (await next.isVisible({ timeout: 1500 }).catch(() => false)) {
+  //         await humanClick(page, next, fp).catch(() => {});
+  //         await sleep(12000 + Math.random() * 18000);
+  //       }
+  //     }
+
+  //     markViewProfileWatched(profileName, videoId);
+  //     result.success = true;
+  //   } catch (err) {
+  //     result.error = err.message || String(err);
+  //     console.error(`[VIEW] ${profileName} fail: ${result.error}`);
+  //   } finally {
+  //     if (context) {
+  //       await persistProfile(
+  //         profileName,
+  //         context,
+  //         {
+  //           lastVideoId: videoId || '',
+  //           lastWatchedAt: new Date(),
+  //           lastRoute: result.route || '',
+  //           lastCountry: lease ? lease.country : '',
+  //           lastIp: lease ? lease.ip : '',
+  //         },
+  //         result.success
+  //       );
+  //       await context.close().catch(() => {});
+  //     }
+  //     if (lease) proton.release(lease.slotIdx);
+  //   }
+
+  //   return result;
+  // }
+
+
+// proton vpn use krya vina local wifi per view perform krva mate
+  async _performView(videoUrl, { profileName, videoId, title, channelName, handle }) {
+    const result = {
+      botName: profileName,
+      success: false,
+      watchedSeconds: 0,
+      adShown: false,
+      adSeconds: 0,
+      error: null,
+      route: null,
+    };
+
+    // LOCAL WIFI TESTING: Proton comment karyu
+    // let lease = null;
+    let lease = { iface: 'wifi', country: 'IN', ip: 'local-wifi', slotIdx: -1 };
+    let context = null;
+
+    try {
+      // lease = await proton.lease(profileName, videoId);
+      // process.env.YT_PROXY_IFACE = lease.iface;
+
+      const launched = await this._launchWithProfile(profileName, {
+        headless: process.env.HEADLESS === 'true',
+        country: lease.country,
+      });
+      context = launched.context;
+      const { page, fingerprint: fp, userDataDir } = launched;
+
+      const warmMarker = path.join(userDataDir, '.warmed_ok.json');
+      if (!fs.existsSync(warmMarker)) {
+        await page
+          .goto('https://www.youtube.com/', { waitUntil: 'domcontentloaded', timeout: navTimeout() })
+          .catch(() => {});
+        await sleep(2500 + Math.random() * 3000);
+        await this._dismissBanners(page);
+        await humanScroll(page, 400 + Math.random() * 500);
+        await sleep(3000 + Math.random() * 4000);
+        fs.writeFileSync(warmMarker, JSON.stringify({ at: Date.now() }));
+        await persistProfile(profileName, context, { warmed: true, warmedAt: new Date() });
+      }
+
+      const route = await this._navigateTrusted(page, { videoId, title, channelName, handle }, fp);
+      if (!route) throw new Error('not reachable via trusted route');
+      result.route = route;
+
+      await this._dismissBanners(page);
+      await simulateHumanBehavior(page, fp);
+      await sleep(1200 + Math.random() * 1500);
+
+      const dur = await page
+        .evaluate(() => {
+          const v = document.querySelector('video');
+          return v && isFinite(v.duration) ? v.duration : 0;
+        })
+        .catch(() => 0);
+
+      const min = parseInt(process.env.VIEW_WATCH_TIME_MIN || '75', 10) || 75;
+      const maxS = parseInt(process.env.VIEW_WATCH_TIME_MAX || '200', 10) || 200;
+      let target = min + Math.floor(Math.random() * (maxS - min + 1));
+      if (dur > 20 && dur < 90) {
+        target = Math.max(35, Math.floor(dur * (0.6 + Math.random() * 0.3)));
+      }
+
+      const watched = await this._watchVideo(page, profileName, {
+        viewOnly: true,
+        watchHours: false,
+        targetSec: target,
+        fp,
+      });
+      result.watchedSeconds = watched.seconds;
+      result.adShown = watched.adShown;
+      result.adSeconds = watched.adSeconds;
+
+      if (Math.random() < 0.75) {
+        const next = page.locator('a[href*="/watch?v="]').nth(1 + Math.floor(Math.random() * 6));
+        if (await next.isVisible({ timeout: 1500 }).catch(() => false)) {
+          await humanClick(page, next, fp).catch(() => {});
+          await sleep(12000 + Math.random() * 18000);
+        }
+      }
+
+      markViewProfileWatched(profileName, videoId);
+      result.success = true;
+    } catch (err) {
+      result.error = err.message || String(err);
+      console.error(`[VIEW] ${profileName} fail: ${result.error}`);
+    } finally {
+      if (context) {
+        await persistProfile(
+          profileName,
+          context,
+          {
+            lastVideoId: videoId || '',
+            lastWatchedAt: new Date(),
+            lastRoute: result.route || '',
+            lastCountry: lease ? lease.country : '',
+            lastIp: lease ? lease.ip : '',
+          },
+          result.success
+        );
+        await context.close().catch(() => {});
+      }
+      // if (lease) proton.release(lease.slotIdx);
+      if (lease && lease.slotIdx >= 0) proton.release(lease.slotIdx);
+    }
+
+    return result;
+  }
+
+  async _fetchYoutubeTitle(videoUrl, videoId) {
+    const id = videoId || extractYoutubeVideoId(videoUrl);
+    try {
+      const res = await fetch(
+        `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${id}&format=json`
+      );
+      const d = await res.json();
+      return {
+        title: d.title || '',
+        channel: d.author_name || '',
+        handle: (d.author_url || '').split('/').pop() || '',
+      };
+    } catch (_) {
+      return { title: '', channel: '', handle: '' };
+    }
+  }
+
+  async processViews(videoUrl, opts = {}) {
+    const count = Math.max(1, parseInt(opts.botCount, 10) || 1);
+    const videoId = extractYoutubeVideoId(videoUrl);
+    if (!videoId) throw new Error('bad videoUrl');
+
+    const meta = await this._fetchYoutubeTitle(videoUrl, videoId);
+    const profiles = await pickGuestViewProfiles(count, videoId);
+    const concurrency = Math.max(1, parseInt(process.env.PROTON_SLOTS || '20', 10) || 20);
+    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+
+    let idx = 0;
+    const results = [];
+
+    async function worker() {
+      while (idx < profiles.length) {
+        const name = profiles[idx++];
+        const r = await this._performView(videoUrl, {
+          profileName: name,
+          videoId,
+          title: meta.title,
+          channelName: meta.channel,
+          handle: meta.handle,
+        });
+        results.push(r);
+        // if (onProgress) await onProgress(r).catch(() => {});
+        await Promise.resolve(onProgress(r)).catch(() => {});
+        await sleep(1200 + Math.random() * 4000);
+      }
+    }
+
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, profiles.length) }, () => worker.call(this))
+    );
     return results;
   }
 
@@ -660,9 +1087,13 @@ class BotService {
     const doLike = viewOnly ? false : options.doLike !== false;
     const doComment = viewOnly ? false : !!options.doComment;
     const commentText = doComment ? (options.commentText || pickRandomComment(options.comments)) : null;
+    const videoId = extractYoutubeVideoId(videoUrl);
 
-    const isHeadless = false;
-    const { browser, page, proxyObj, localAnonymizedUrl } = await this._launchWithProfile(botData.botName, { headless: isHeadless });
+    const lease = await proton.lease(botData.botName, videoId);
+    const { browser, context, page, fingerprint: fp } = await this._launchWithProfile(botData.botName, {
+      headless: false,
+      country: lease.country,
+    });
 
     const result = {
       botName: botData.botName,
@@ -682,40 +1113,61 @@ class BotService {
 
       if (!(await this._isLoggedIn(page))) {
         const cookies = normalizeCookies(botData.cookies || []);
-        await browser.addCookies(cookies).catch(() => {});
+        await context.addCookies(cookies).catch(() => {});
         await page.goto('https://www.youtube.com', { waitUntil: 'domcontentloaded', timeout: navTimeout() });
         await sleep(2000);
       }
 
-      if (!(await this._isLoggedIn(page))) throw new Error('Session expired');
+      if (!(await this._isLoggedIn(page))) {
+        await Bot.updateOne({ _id: botData._id }, { $set: { sessionExpired: true } }).catch(() => {});
+        throw new Error('Session expired');
+      }
+      await Bot.updateOne({ _id: botData._id }, { $set: { sessionExpired: false } }).catch(() => {});
 
-      await page.goto(videoUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout() });
-      await sleep(2500);
-      await this._dismissBanners(page);
-      await simulateHumanBehavior(page, botData.botName).catch(() => {});
-      await this._humanStartVideo(page, botData.botName);
+      const route = await this._navigateTrusted(
+        page,
+        {
+          videoId,
+          title: options.videoTitle,
+          channelName: options.channelName,
+          handle: options.handle,
+        },
+        fp
+      );
+      if (!route) throw new Error('trusted route failed');
 
-      const watchSec = await this._watchVideo(page, botData.botName, { viewOnly: !!options.viewOnly, watchHours });
-      result.watchedSeconds = watchSec;
+      await simulateHumanBehavior(page, fp);
+      const watched = await this._watchVideo(page, botData.botName, {
+        viewOnly: !!options.viewOnly,
+        watchHours,
+        targetSec: 80 + Math.floor(Math.random() * 60),
+        fp,
+      });
+      result.watchedSeconds = watched.seconds;
 
       if (doLike) {
-        const likeResult = await this._clickLike(page, botData.botName);
+        const likeResult = await this._clickLike(page);
         result.liked = !!likeResult.success && !likeResult.alreadyLiked;
         result.alreadyLiked = !!likeResult.alreadyLiked;
       }
 
       if (doComment && commentText) {
-        await this._postComment(page, botData.botName, commentText);
+        await this._postComment(page, commentText);
         result.commented = true;
       }
 
       result.success = true;
     } catch (err) {
       result.error = err.message;
-      if (proxyObj && /ERR_|SSL_|Timeout/i.test(err.message)) this._markProxyExhausted(proxyObj, err.message);
     } finally {
+      await persistProfile(botData.botName, context, {
+        lastVideoId: videoId || '',
+        lastWatchedAt: new Date(),
+        lastCountry: lease.country,
+        lastIp: lease.ip,
+      });
       await browser.close().catch(() => {});
-      if (localAnonymizedUrl) await proxyChain.closeAnonymizedProxy(localAnonymizedUrl, true).catch(() => {});
+      proton.release(lease.slotIdx);
     }
 
     return result;
@@ -725,211 +1177,21 @@ class BotService {
     return this.performActionWithBot(videoUrl, botData, { doLike: true, doComment: false });
   }
 
-  async _watchVideo(page, botName, opts = {}) {
-    const watchHours = !!opts.watchHours;
-    const viewOnly = !!opts.viewOnly;
-    const turboMode = !!opts.turboMode;
-    const statsTracker = opts.statsTracker || null;
-    const countAsView = viewOnly || watchHours;
-    const targetVolume = Number((0.25 + Math.random() * 0.20).toFixed(2));
-
-    try {
-      const playerLoc = page.locator('#movie_player video, #movie_player').first();
-      await playerLoc.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
-      await sleep(500);
-
-      const isPaused = await page.evaluate(() => {
-        const v = document.querySelector('video');
-        return !v || v.paused || v.currentTime === 0;
-      }).catch(() => true);
-
-      if (isPaused) {
-        await playerLoc.click({ force: true, timeout: 4000 }).catch(() => {});
-        await page.keyboard.press('k').catch(() => {});
-        await sleep(700);
-      }
-
-      await this._forceLowestQuality(page);
-
-      await page.evaluate(async (vol) => {
-        const video = document.querySelector('video');
-        if (!video) return;
-        video.muted = false;
-        video.volume = vol;
-        if (video.paused) {
-          await video.play().catch(async () => {
-            video.muted = true;
-            await video.play().catch(() => {});
-            setTimeout(() => {
-              video.muted = false;
-              video.volume = vol;
-            }, 800);
-          });
-        }
-        const muteBtn = document.querySelector('button.ytp-mute-button');
-        if (muteBtn && (muteBtn.getAttribute('aria-label') || '').toLowerCase().includes('unmute')) {
-          muteBtn.click();
-        }
-      }, targetVolume);
-    } catch (_) {}
-
-    let maxPlayed = 0;
-    let isUnmuted = true;
-
-    if (countAsView) {
-      await sleep(15000);
-      await this._dismissBanners(page).catch(() => {});
-      await this._skipAdsIfPresent(page, botName);
-      await this._forceLowestQuality(page);
-
-      const playerCrash = await page.evaluate(() => {
-        const bodyText = document.body ? document.body.innerText : '';
-        if (bodyText.includes('Something went wrong')) return 'Something went wrong';
-        if (bodyText.includes('Sign in to confirm')) return 'Sign in bot check';
-        if (document.querySelector('.ytp-error, #error-screen')) return 'ytp-error';
-        return null;
-      }).catch(() => null);
-
-      if (playerCrash) {
-        throw new Error(`YouTube player blocked (${playerCrash}) - rotating IP`);
-      }
-
-      const check15 = await page.evaluate((vol) => {
-        const v = document.querySelector('video');
-        if (!v) return { time: 0, unmuted: false };
-        if (v.muted) {
-          v.muted = false;
-          v.volume = vol;
-        }
-        if (v.paused) v.play().catch(() => {});
-        return { time: v.currentTime, unmuted: !v.muted && v.volume > 0 };
-      }, targetVolume).catch(() => ({ time: 0, unmuted: false }));
-
-      maxPlayed = Math.max(maxPlayed, check15.time);
-      isUnmuted = check15.unmuted;
-
-      if (maxPlayed < 1.5) {
-        throw new Error(`Stream stalled at ${maxPlayed.toFixed(1)}s in first 15s`);
-      }
-    }
-
-    const minSec = turboMode ? 40 : (parseInt(process.env.VIEW_WATCH_TIME_MIN || '60', 10));
-    const maxSec = turboMode ? 55 : (parseInt(process.env.VIEW_WATCH_TIME_MAX || '115', 10));
-    let targetSec = minSec + Math.floor(Math.random() * (Math.max(minSec, maxSec) - minSec + 1));
-
-    try {
-      const dur = await page.evaluate(() => {
-        const v = document.querySelector('video');
-        return v && isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
-      });
-      if (dur >= 15 && dur < 60) {
-        targetSec = Math.max(35, Math.floor(dur * 0.85));
-      }
-    } catch (_) {}
-
-    const remainingSec = Math.max(35, targetSec - 15);
-    console.log(`[${botName}] Unmuted (vol=${targetVolume}) verified (${maxPlayed.toFixed(1)}s)! Watching ${remainingSec}s more...`);
-
-    const endAt = Date.now() + remainingSec * 1000;
-    let step = 0;
-    const didMicroPause = Math.random() < 0.35;
-
-    while (Date.now() < endAt) {
-      step++;
-      if (step === 2) await this._dismissBanners(page).catch(() => {});
-      await this._skipAdsIfPresent(page, botName);
-      if (step === 1 || step % 5 === 0) await this._forceLowestQuality(page);
-
-      const cur = await page.evaluate((vol) => {
-        const v = document.querySelector('video');
-        if (v) {
-          if (v.muted) {
-            v.muted = false;
-            v.volume = vol;
-          }
-          if (v.paused && !v.ended) v.play().catch(() => {});
-          return v.currentTime;
-        }
-        return 0;
-      }, targetVolume).catch(() => 0);
-
-      if (cur > maxPlayed) maxPlayed = cur;
-
-      if (step % 3 === 0) {
-        await page.mouse.move(
-          200 + Math.random() * 820,
-          170 + Math.random() * 340,
-          { steps: 10 }
-        ).catch(() => {});
-      }
-
-      if (didMicroPause && step === 7) {
-        await page.keyboard.press('k').catch(() => {});
-        await sleep(1400);
-        await page.keyboard.press('k').catch(() => {});
-      }
-
-      if (step === 10) {
-        await page.evaluate(() => window.scrollBy({ top: 420, behavior: 'smooth' })).catch(() => {});
-      } else if (step === 15) {
-        await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'smooth' })).catch(() => {});
-      }
-
-      const left = endAt - Date.now();
-      if (left <= 0) break;
-      await sleep(Math.min(1500, left));
-    }
-
-    await page.evaluate(() => {
-      const v = document.querySelector('video');
-      if (v && !v.paused) v.pause();
-    }).catch(() => {});
-    await sleep(4000);
-
-    const wtPings = statsTracker ? statsTracker.watchtimePings : -1;
-    const qoePings = statsTracker ? statsTracker.qoePings : -1;
-    console.log(
-      `[${botName}] Watch done | played=${maxPlayed.toFixed(1)}s | unmuted=${isUnmuted} | watchtimePings=${wtPings} | qoePings=${qoePings}`
-    );
-
-    if (countAsView && maxPlayed < 40) {
-      throw new Error(`Video played only ${maxPlayed.toFixed(1)}s (< 40s)`);
-    }
-    if (statsTracker && statsTracker.watchtimePings === 0) {
-      throw new Error('YouTube server did not confirm watchtime ping');
-    }
-
-    return Math.round(maxPlayed);
-  }
-
-  async _humanStartVideo(page) {
-    try {
-      const playBtn = page.locator('.ytp-large-play-button, button.ytp-play-button').first();
-      if (await playBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-        await playBtn.click({ timeout: 2000 }).catch(() => {});
-      } else {
-        await page.evaluate(() => {
-          const v = document.querySelector('video');
-          if (v && v.paused) {
-            v.muted = false;
-            v.volume = 0.35;
-            v.play().catch(() => {});
-          }
-        });
-      }
-    } catch (_) {}
-  }
-
   async _clickLike(page) {
-    const btn = page.locator('like-button-view-model button, #segmented-like-button button').first();
+    const btn = page.locator(
+      'like-button-view-model button, #segmented-like-button button, button[aria-label*="like this video" i]'
+    ).first();
     if ((await btn.count()) > 0) {
+      const pressed = await btn.getAttribute('aria-pressed').catch(() => 'false');
+      if (pressed === 'true') return { success: true, alreadyLiked: true };
       await btn.click({ delay: 60 }).catch(() => {});
+      await sleep(1000);
       return { success: true, alreadyLiked: false };
     }
     return { success: false, error: 'Like button not found' };
   }
 
-  async _postComment(page, botName, text) {
+  async _postComment(page, text) {
     await page.evaluate(() => window.scrollBy(0, 600));
     await sleep(1500);
     const box = page.locator('#placeholder-area, #simplebox-placeholder').first();
@@ -950,9 +1212,10 @@ class BotService {
   }
 
   async _pickRandomBots(count) {
-    const all = await Bot.find();
-    this._shuffle(all);
-    return all.slice(0, Math.min(count, all.length));
+    const active = await Bot.find({ sessionExpired: { $ne: true } });
+    const pool = active.length >= count ? active : await Bot.find();
+    this._shuffle(pool);
+    return pool.slice(0, Math.min(count, pool.length));
   }
 
   async processActions(videoUrl, opts = {}) {
@@ -961,290 +1224,6 @@ class BotService {
     return runWithConcurrency(pool, concurrency, (bot) =>
       this.performActionWithBot(videoUrl, bot, opts)
     );
-  }
-
-  async processViews(videoUrl, opts = {}) {
-    const count = Math.max(1, parseInt(opts.botCount, 10) || 1);
-    const videoId = extractYoutubeVideoId(videoUrl);
-    const profiles = pickGuestViewProfiles(count, videoId);
-    const concurrency = Math.max(1, parseInt(process.env.BOT_CONCURRENCY_MAX || '2', 10) || 2);
-
-    console.log(
-      `[VIEWS] ${profiles.length} guest profile(s) | HEADED UNMUTED concurrency=${concurrency} | savedProxies=${proxyPool.proxies.length} → ${videoUrl}`
-    );
-
-    let videoTitle = opts.videoTitle || (await this._fetchYoutubeTitle(videoUrl, videoId).catch(() => null)) || videoId;
-    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
-
-    const results = await runWithConcurrency(profiles, concurrency, async (profileName, index) => {
-      await sleep((index % concurrency) * 4500 + 3500 + Math.floor(Math.random() * 5500));
-      const result = await this._performGuestView(videoUrl, {
-        profileName,
-        videoId,
-        videoTitle,
-      }, 0, index);
-      if (onProgress) {
-        await onProgress(result).catch(() => {});
-      }
-      return result;
-    });
-
-    console.log(
-      `[VIEWS] Done ${results.length} | success=${results.filter((r) => r && r.success).length}`
-    );
-    return results;
-  }
-
-  async _fetchYoutubeTitle(videoUrl, videoId) {
-    const id = videoId || extractYoutubeVideoId(videoUrl);
-    const oembed = `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${id}&format=json`;
-    try {
-      const axios = require('axios');
-      const { data } = await axios.get(oembed, { timeout: 8000 });
-      if (data && data.title) {
-        const title = String(data.title).trim();
-        const author = data.author_name ? String(data.author_name).trim() : '';
-        return author ? `${title} ${author}` : title;
-      }
-    } catch (_) {}
-    return id || null;
-  }
-
-  async _upsertViewBotDb(profileName, patch = {}) {
-    try {
-      const update = { ...patch, profileName, updatedAt: new Date() };
-      if (Array.isArray(patch.cookies)) update.cookieCount = patch.cookies.length;
-      return await ViewBot.findOneAndUpdate(
-        { profileName },
-        { $set: update, $setOnInsert: { createdAt: new Date() } },
-        { upsert: true, new: true }
-      );
-    } catch (_) {
-      return null;
-    }
-  }
-
-  async _launchGuestViewProfile(profileName, retryAttempt = 0, indexOverride = null) {
-    const userDataDir = profileDir(profileName);
-    const { args: baseArgs, width, height, lowMem } = vmwareArgs();
-    let args = [...baseArgs];
-
-    const stripFlags = new Set([
-      '--headless',
-      '--headless=new',
-      '--mute-audio',
-      '--disable-gpu',
-      '--disable-software-rasterizer',
-      '--single-process',
-      '--in-process-gpu',
-      '--no-zygote',
-      '--renderer-process-limit=1',
-    ]);
-    args = args.filter((a) => !stripFlags.has(a) && !String(a).startsWith('--headless'));
-
-    if (!args.includes('--disable-blink-features=AutomationControlled')) {
-      args.push('--disable-blink-features=AutomationControlled');
-    }
-    args.push(
-      '--disable-dev-shm-usage',
-      '--autoplay-policy=no-user-gesture-required',
-      '--use-fake-device-for-media-stream',
-      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-      '--disable-infobars',
-      '--no-default-browser-check',
-      '--no-first-run',
-      '--window-size=1366,768'
-    );
-
-    const browserBrand = 'Google Chrome';
-    const engine = 'chromium';
-    const skipIndex = (indexOverride !== null ? indexOverride : 0) + retryAttempt;
-    const proxyObj = await this._getReusableProxy(profileName, false, skipIndex);
-
-    const fp = buildFingerprint(profileName, { lowMem, browserBrand, proxyGeo: proxyObj });
-    fp.browserBrand = browserBrand;
-    fp.engine = engine;
-
-    let localAnonymizedUrl = null;
-    if (proxyObj) {
-      fp.timezoneId = proxyObj.timezoneId || fp.timezoneId;
-      fp.locale = proxyObj.locale || fp.locale;
-      const rawProxyUrl = buildAuthProxyUrl(proxyObj, `${profileName}_${Date.now()}`);
-      localAnonymizedUrl = await proxyChain.anonymizeProxy(rawProxyUrl);
-      console.log(`[VIEWS-PROXY] [${profileName}] Proxy: ${proxyObj.username || proxyObj.server} (${proxyObj.timezoneId})`);
-    } else {
-      console.log(`[VIEWS-PROXY] [${profileName}] Using Direct IP`);
-    }
-
-    logFingerprint(fp);
-
-    await this._upsertViewBotDb(profileName, {
-      fingerprint: fp,
-      browserBrand,
-      engine,
-    });
-
-    const fpOpts = contextOptionsFromFp(fp);
-    const useHeaded = process.env.HEADLESS !== 'true' && (process.platform === 'win32' || !!process.env.DISPLAY);
-    const launchOpts = {
-      headless: !useHeaded,
-      args,
-      ignoreDefaultArgs: ['--enable-automation', '--mute-audio'],
-      ...fpOpts,
-      viewport: lowMem ? { width: width || 1024, height: height || 576 } : fpOpts.viewport || { width: 1366, height: 768 },
-    };
-
-    if (localAnonymizedUrl) {
-      launchOpts.proxy = { server: localAnonymizedUrl };
-    }
-
-    delete launchOpts.executablePath;
-    delete launchOpts.channel;
-
-    const context = await chromium.launchPersistentContext(userDataDir, launchOpts);
-
-    try {
-      await context.addInitScript(fingerprintInitScript(fp), initScriptPayload(fp));
-      await context.setExtraHTTPHeaders(clientHintHeaders(fp)).catch(() => {});
-      await context.addCookies([
-        {
-          name: 'SOCS',
-          value: 'CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiACGgYIgJnPpwY',
-          domain: '.youtube.com',
-          path: '/',
-          secure: true,
-          sameSite: 'Lax',
-        },
-      ]).catch(() => {});
-    } catch (_) {}
-
-    await this._enableSafeDataSaver(context);
-
-    const page = context.pages()[0] || (await context.newPage());
-    return { context, page, profileName, userDataDir, browserBrand, engine, fingerprint: fp, proxyObj, localAnonymizedUrl, isHeaded: useHeaded };
-  }
-  async _performGuestView(videoUrl, { profileName, videoId, videoTitle }, retryAttempt = 0, indexOverride = null) {
-    const result = {
-      botName: profileName,
-      success: false,
-      viewed: false,
-      watchedSeconds: 0,
-      error: null,
-      profile: profileName,
-    };
-
-    let context;
-    let currentProxy = null;
-    let localProxyTunnel = null;
-
-    try {
-      if (videoId && isViewProfileOnCooldown(profileName, videoId)) {
-        throw new Error(`Profile ${profileName} on 72h cooldown`);
-      }
-
-      const launched = await this._launchGuestViewProfile(profileName, retryAttempt, indexOverride);
-      context = launched.context;
-      currentProxy = launched.proxyObj;
-      localProxyTunnel = launched.localAnonymizedUrl;
-      const page = launched.page;
-      const turboMode = !!(currentProxy && currentProxy.unlimitedHourly);
-
-      const statsTracker = { watchtimePings: 0, qoePings: 0 };
-      page.on('response', (res) => {
-        const u = res.url();
-        if (res.status() >= 200 && res.status() < 400) {
-          if (u.includes('/api/stats/watchtime') || u.includes('/api/stats/playback')) {
-            statsTracker.watchtimePings++;
-          }
-          if (u.includes('/api/stats/qoe')) {
-            statsTracker.qoePings++;
-          }
-        }
-      });
-
-      const cleanWatchUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : videoUrl;
-      if (!cleanWatchUrl) throw new Error('No videoUrl');
-
-      await this._navigateToExactVideo(page, {
-        videoId,
-        videoTitle,
-        cleanWatchUrl,
-        profileName,
-        turboMode,
-      });
-      await sleep(2000);
-
-      await this._dismissBanners(page).catch(() => {});
-      await page.waitForSelector('video, #movie_player', { timeout: actionTimeout() }).catch(() => {});
-      await simulateHumanBehavior(page, profileName).catch(() => {});
-      await this._humanStartVideo(page);
-      await this._skipAdsIfPresent(page, profileName);
-
-      const watchSec = await this._watchVideo(page, profileName, {
-        viewOnly: true,
-        watchHours: false,
-        turboMode,
-        statsTracker,
-      });
-      result.watchedSeconds = watchSec;
-      result.viewed = true;
-      result.success = true;
-
-      if (videoId) markViewProfileWatched(profileName, videoId);
-
-      try {
-        const cookies = normalizeCookies((await context.cookies()) || []);
-        const cooldownPatch = videoId ? { [`videoCooldown.${videoId}`]: new Date() } : {};
-        await ViewBot.findOneAndUpdate(
-          { profileName },
-          {
-            $set: {
-              cookies,
-              cookieCount: cookies.length,
-              lastVideoId: videoId || '',
-              lastWatchedAt: new Date(),
-              updatedAt: new Date(),
-              ...cooldownPatch,
-            },
-            $inc: { totalViews: 1 },
-            $setOnInsert: { createdAt: new Date() },
-          },
-          { upsert: true }
-        );
-      } catch (_) {}
-
-      console.log(
-        `[VIEWS] ${profileName} ✅ REALTIME-VERIFIED (${watchSec}s | headed=${launched.isHeaded} | watchtimePings=${statsTracker.watchtimePings} | Proxy: ${currentProxy ? currentProxy.username : 'Direct'})`
-      );
-    } catch (err) {
-      result.error = err.message || String(err);
-      console.error(`[VIEWS] ${profileName} failed (Attempt ${retryAttempt + 1}):`, result.error);
-
-      if (context) {
-        await context.close().catch(() => {});
-        context = null;
-      }
-      if (localProxyTunnel) {
-        await proxyChain.closeAnonymizedProxy(localProxyTunnel, true).catch(() => {});
-        localProxyTunnel = null;
-      }
-
-      const isHardProxyAuthOrQuotaErr = /ERR_PROXY|407|402|502|TUNNEL_CONNECTION_FAILED|ECONNRESET/i.test(result.error);
-      if (currentProxy && isHardProxyAuthOrQuotaErr) {
-        this._markProxyExhausted(currentProxy, result.error);
-      }
-
-      const maxRetries = Math.max(4, proxyPool.proxies.length);
-      if (currentProxy && retryAttempt < maxRetries) {
-        console.log(`[VIEWS-RETRY] ${profileName} retrying with next Oxylabs account...`);
-        return this._performGuestView(videoUrl, { profileName, videoId, videoTitle }, retryAttempt + 1, indexOverride);
-      }
-    } finally {
-      if (context) await context.close().catch(() => {});
-      if (localProxyTunnel) await proxyChain.closeAnonymizedProxy(localProxyTunnel, true).catch(() => {});
-    }
-
-    return result;
   }
 
   async processWatchHours(videoUrl, opts = {}) {
@@ -1266,7 +1245,12 @@ class BotService {
   }
 
   async performSubscribeWithBot(url, botData) {
-    const { browser, page, localAnonymizedUrl } = await this._launchWithProfile(botData.botName, { headless: false });
+    const videoId = extractYoutubeVideoId(url);
+    const lease = await proton.lease(botData.botName, videoId);
+    const { browser, page } = await this._launchWithProfile(botData.botName, {
+      headless: false,
+      country: lease.country,
+    });
     try {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: navTimeout() });
       const btn = page.locator('ytd-subscribe-button-renderer button').first();
@@ -1276,7 +1260,7 @@ class BotService {
       return { botName: botData.botName, success: false, error: err.message };
     } finally {
       await browser.close().catch(() => {});
-      if (localAnonymizedUrl) await proxyChain.closeAnonymizedProxy(localAnonymizedUrl, true).catch(() => {});
+      proton.release(lease.slotIdx);
     }
   }
 }

@@ -1,26 +1,15 @@
 /**
  * Per-bot / per-view-profile browser fingerprint spoofing for Playwright.
- * Upgraded: Real device screen ratios, proxy geo-sync, WebRTC leak protection,
- * 1 Lakh+ deterministic profiles, and human-like behavior simulation.
+ * v3 — Desktop + Mobile (iOS/Android), geo-locked locales, WebRTC leak guard,
+ * BotGuard-safe hooks, 1L+ deterministic profiles.
  */
 
 'use strict';
 
 const crypto = require('crypto');
 
-let UserAgent;
-try {
-  UserAgent = require('user-agents');
-} catch (_) {
-  UserAgent = null;
-}
-
 function hashSeed(str) {
   return crypto.createHash('sha256').update(String(str || 'default')).digest();
-}
-
-function pick(seed, arr) {
-  return arr[seed[0] % arr.length];
 }
 
 function intFrom(seed, offset, min, max) {
@@ -28,62 +17,104 @@ function intFrom(seed, offset, min, max) {
   return min + (n % (max - min + 1));
 }
 
-const BROWSER_BRANDS = [
-  'Google Chrome', 'Apple Safari', 'Microsoft Edge', 'Mozilla Firefox',
-  'Brave', 'Opera', 'Opera GX', 'Vivaldi', 'LibreWolf', 'Zen Browser',
-  'Arc', 'DuckDuckGo', 'Chromium', 'Waterfox', 'Mullvad Browser',
-  'Ecosia', 'Yandex Browser', 'Floorp', 'Thorium', 'Ungoogled Chromium',
-];
+function pick(seed, arr) {
+  return arr[seed[0] % arr.length];
+}
 
-const BRAND_META = {
-  'Google Chrome': { engine: 'chromium', channel: 'chrome', chBrand: 'Google Chrome', uaHint: 'Chrome' },
-  'Apple Safari': { engine: 'webkit', channel: null, chBrand: 'Safari', uaHint: 'Safari' },
-  'Microsoft Edge': { engine: 'chromium', channel: 'msedge', chBrand: 'Microsoft Edge', uaHint: 'Edg' },
-  'Mozilla Firefox': { engine: 'firefox', channel: null, chBrand: 'Firefox', uaHint: 'Firefox' },
-  Brave: { engine: 'chromium', channel: null, chBrand: 'Brave', uaHint: 'Chrome' },
-  Opera: { engine: 'chromium', channel: null, chBrand: 'Opera', uaHint: 'OPR' },
-  'Opera GX': { engine: 'chromium', channel: null, chBrand: 'Opera', uaHint: 'OPR' },
-  Vivaldi: { engine: 'chromium', channel: null, chBrand: 'Vivaldi', uaHint: 'Vivaldi' },
-  LibreWolf: { engine: 'firefox', channel: null, chBrand: 'Firefox', uaHint: 'Firefox' },
-  'Zen Browser': { engine: 'firefox', channel: null, chBrand: 'Firefox', uaHint: 'Firefox' },
-  Arc: { engine: 'chromium', channel: null, chBrand: 'Arc', uaHint: 'Chrome' },
-  DuckDuckGo: { engine: 'chromium', channel: null, chBrand: 'DuckDuckGo', uaHint: 'Chrome' },
-  Chromium: { engine: 'chromium', channel: 'chromium', chBrand: 'Chromium', uaHint: 'Chrome' },
-  Waterfox: { engine: 'firefox', channel: null, chBrand: 'Firefox', uaHint: 'Firefox' },
-  'Mullvad Browser': { engine: 'firefox', channel: null, chBrand: 'Firefox', uaHint: 'Firefox' },
-  Ecosia: { engine: 'chromium', channel: null, chBrand: 'Chromium', uaHint: 'Chrome' },
-  'Yandex Browser': { engine: 'chromium', channel: null, chBrand: 'Yandex', uaHint: 'YaBrowser' },
-  Floorp: { engine: 'firefox', channel: null, chBrand: 'Firefox', uaHint: 'Firefox' },
-  Thorium: { engine: 'chromium', channel: null, chBrand: 'Chromium', uaHint: 'Chrome' },
-  'Ungoogled Chromium': { engine: 'chromium', channel: 'chromium', chBrand: 'Chromium', uaHint: 'Chrome' },
+/* ---------------------------------------------------------------- *
+ * GEO → locale/timezone (proxy country par thi force thay)
+ * ---------------------------------------------------------------- */
+const GEO_MAP = {
+  US: { locale: 'en-US', timezoneId: 'America/New_York', languages: ['en-US', 'en'] },
+  US_W: { locale: 'en-US', timezoneId: 'America/Los_Angeles', languages: ['en-US', 'en'] },
+  UK: { locale: 'en-GB', timezoneId: 'Europe/London', languages: ['en-GB', 'en'] },
+  CA: { locale: 'en-CA', timezoneId: 'America/Toronto', languages: ['en-CA', 'en', 'fr-CA'] },
+  IN: { locale: 'en-IN', timezoneId: 'Asia/Kolkata', languages: ['en-IN', 'en', 'hi'] },
+  AU: { locale: 'en-AU', timezoneId: 'Australia/Sydney', languages: ['en-AU', 'en'] },
 };
 
-function pickStableBrowserBrand(profileName) {
-  const seed = hashSeed(profileName || 'bot');
-  const idx = (seed[0] + seed[1] * 31 + seed[2] * 17) % BROWSER_BRANDS.length;
-  return BROWSER_BRANDS[idx];
+function resolveGeo(opts, seed) {
+  const country = (opts.proxyGeo && opts.proxyGeo.country) || process.env.FP_COUNTRY;
+  if (country) {
+    const key = String(country).toUpperCase();
+    if (GEO_MAP[key]) return GEO_MAP[key];
+    if (key === 'US') return GEO_MAP.US;
+  }
+  const weighted = ['US', 'US', 'US_W', 'UK', 'UK', 'CA', 'CA', 'IN', 'AU'];
+  return GEO_MAP[weighted[seed[12] % weighted.length]];
 }
 
-function getBrandMeta(brand) {
-  return BRAND_META[brand] || { engine: 'chromium', channel: 'chrome', chBrand: 'Google Chrome', uaHint: 'Chrome' };
-}
+/* ---------------------------------------------------------------- *
+ * Mobile devices (US/UK/CA common models)
+ * ---------------------------------------------------------------- */
+const MOBILE_DEVICES = {
+  ios: [
+    { name: 'iPhone 14 Pro',     uaVer: '17_5', w: 393, h: 852, dpr: 3 },
+    { name: 'iPhone 14 Pro Max', uaVer: '17_4', w: 430, h: 932, dpr: 3 },
+    { name: 'iPhone 13',         uaVer: '16_6', w: 390, h: 844, dpr: 3 },
+    { name: 'iPhone 15 Pro',     uaVer: '18_1', w: 393, h: 852, dpr: 3 },
+    { name: 'iPhone 16 Pro',     uaVer: '18_3', w: 402, h: 874, dpr: 3 },
+    { name: 'iPhone 12',         uaVer: '15_7', w: 390, h: 844, dpr: 3 },
+    { name: 'iPhone 13 Pro',     uaVer: '16_5', w: 390, h: 844, dpr: 3 },
+    { name: 'iPhone 11',         uaVer: '14_8', w: 414, h: 896, dpr: 2 },
+    { name: 'iPhone 12 Pro Max', uaVer: '15_4', w: 428, h: 926, dpr: 3 },
+  ],
+  android: [
+    { name: 'Samsung Galaxy S24 Ultra', uaVer: '14', chrome: '135', w: 412, h: 915, dpr: 3.5 },
+    { name: 'Samsung Galaxy S24',       uaVer: '14', chrome: '135', w: 360, h: 780, dpr: 3 },
+    { name: 'Samsung Galaxy S23',       uaVer: '13', chrome: '132', w: 360, h: 780, dpr: 3 },
+    { name: 'Google Pixel 8 Pro',       uaVer: '14', chrome: '134', w: 412, h: 915, dpr: 2.625 },
+    { name: 'Google Pixel 8',           uaVer: '14', chrome: '133', w: 412, h: 915, dpr: 2.625 },
+    { name: 'Google Pixel 7',           uaVer: '13', chrome: '130', w: 412, h: 915, dpr: 2.625 },
+    { name: 'OnePlus 12',               uaVer: '14', chrome: '132', w: 412, h: 915, dpr: 3 },
+    { name: 'Xiaomi 14',                uaVer: '14', chrome: '131', w: 393, h: 873, dpr: 3 },
+  ],
+};
 
-function getEngineForBrand(brand) {
-  return getBrandMeta(brand).engine;
-}
-
-// 100% Real-world Desktop Screen & Exact Browser Viewport Pairs (Never looks fake)
+/* ---------------------------------------------------------------- *
+ * Desktop screens / GPU pools
+ * ---------------------------------------------------------------- */
 const REAL_DESKTOP_SCREENS = [
   { screenW: 1920, screenH: 1080, viewW: 1920, viewH: 969, taskbar: 40 },
   { screenW: 1920, screenH: 1080, viewW: 1903, viewH: 969, taskbar: 40 },
   { screenW: 1366, screenH: 768,  viewW: 1366, viewH: 657, taskbar: 40 },
   { screenW: 1536, screenH: 864,  viewW: 1536, viewH: 754, taskbar: 40 },
-  { screenW: 1440, screenH: 900,  viewW: 1440, viewH: 789, taskbar: 25 }, // MacBook Air/Pro
-  { screenW: 1680, screenH: 1050, viewW: 1680, viewH: 939, taskbar: 25 }, // Mac
+  { screenW: 1440, screenH: 900,  viewW: 1440, viewH: 789, taskbar: 25 },
+  { screenW: 1680, screenH: 1050, viewW: 1680, viewH: 939, taskbar: 25 },
   { screenW: 2560, screenH: 1440, viewW: 2560, viewH: 1329, taskbar: 40 },
   { screenW: 1600, screenH: 900,  viewW: 1600, viewH: 789, taskbar: 40 },
 ];
 
+const WEBGL_BY_OS = {
+  win: [
+    { vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+    { vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 (0x00002184) Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+    { vendor: 'Google Inc. (Intel)',  renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E9B) Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+    { vendor: 'Google Inc. (Intel)',  renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+    { vendor: 'Google Inc. (AMD)',    renderer: 'ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+  ],
+  mac: [
+    { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)' },
+    { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)' },
+    { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)' },
+  ],
+  // Mobile GPUs — Adreno / Mali / Apple A-series
+  ios: [
+    { vendor: 'Apple Inc.', renderer: 'Apple GPU' },
+    { vendor: 'Apple Inc.', renderer: 'Apple A16 GPU' },
+    { vendor: 'Apple Inc.', renderer: 'Apple A17 Pro GPU' },
+  ],
+  android: [
+    { vendor: 'Google Inc. (Qualcomm)', renderer: 'ANGLE (Qualcomm, Adreno (TM) 750, OpenGL ES 3.2)' },
+    { vendor: 'Google Inc. (Qualcomm)', renderer: 'ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)' },
+    { vendor: 'Google Inc. (ARM)',      renderer: 'ANGLE (ARM, Mali-G715, OpenGL ES 3.2)' },
+    { vendor: 'Google Inc. (ARM)',      renderer: 'ANGLE (ARM, Mali-G710, OpenGL ES 3.2)' },
+  ],
+};
+
+/* ---------------------------------------------------------------- *
+ * Locales (fallback pool)
+ * ---------------------------------------------------------------- */
 const LOCALES = [
   { locale: 'en-US', timezoneId: 'America/New_York', languages: ['en-US', 'en'] },
   { locale: 'en-GB', timezoneId: 'Europe/London', languages: ['en-GB', 'en'] },
@@ -92,162 +123,211 @@ const LOCALES = [
   { locale: 'en-CA', timezoneId: 'America/Toronto', languages: ['en-CA', 'en'] },
 ];
 
+/* ---------------------------------------------------------------- *
+ * Platforms
+ * ---------------------------------------------------------------- */
 const PLATFORMS = {
   win: { platform: 'Win32', oscpu: 'Windows NT 10.0; Win64; x64', uaPlatform: '"Windows"' },
   mac: { platform: 'MacIntel', oscpu: 'Intel Mac OS X 10_15_7', uaPlatform: '"macOS"' },
-  linux: { platform: 'Linux x86_64', oscpu: 'Linux x86_64', uaPlatform: '"Linux"' },
+  ios: { platform: 'iPhone', oscpu: 'iPhone', uaPlatform: '"iOS"' },
+  android: { platform: 'Linux armv8l', oscpu: 'Linux armv8l', uaPlatform: '"Android"' },
 };
 
-const WEBGL_BY_OS = {
-  win: [
-    { vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-    { vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-    { vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-    { vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-  ],
-  mac: [
-    { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M1, OpenGL 4.1)' },
-    { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M2, OpenGL 4.1)' },
-    { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M3, OpenGL 4.1)' },
-  ],
-  linux: [
-    { vendor: 'Google Inc. (Google)', renderer: 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader driver)' },
-    { vendor: 'Google Inc. (Mesa)', renderer: 'ANGLE (Mesa, llvmpipe (LLVM 15.0.7), OpenGL 4.5)' },
-  ],
-};
-
-function buildBrandUserAgent(brand, seed, platKey) {
-  const meta = getBrandMeta(brand);
-  const chromeMajors = [130, 131, 132, 133];
-  const ffMajors = [131, 132, 133, 134];
-  const safariMajors = [17, 18];
-  const major =
-    meta.engine === 'firefox'
-      ? ffMajors[seed[3] % ffMajors.length]
-      : meta.engine === 'webkit'
-        ? safariMajors[seed[3] % safariMajors.length]
-        : chromeMajors[seed[3] % chromeMajors.length];
-
-  const winNT = 'Windows NT 10.0; Win64; x64';
-  const macOS = 'Macintosh; Intel Mac OS X 10_15_7';
-  const linux = 'X11; Linux x86_64';
-  const osPart = platKey === 'mac' ? macOS : platKey === 'linux' ? linux : winNT;
-
-  if (meta.engine === 'firefox') {
-    const rv = `${major}.0`;
-    return `Mozilla/5.0 (${osPart}; rv:${rv}) Gecko/20100101 Firefox/${rv}`;
-  }
-  if (meta.engine === 'webkit') {
-    const v = major === 18 ? '18.1' : '17.6';
-    return `Mozilla/5.0 (${macOS}) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${v} Safari/605.1.15`;
-  }
-
-  const chromeBase = `Mozilla/5.0 (${osPart}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
-  if (brand === 'Microsoft Edge') return `${chromeBase} Edg/${major}.0.0.0`;
-  if (brand === 'Opera' || brand === 'Opera GX') return `${chromeBase} OPR/${major}.0.0.0`;
-  if (brand === 'Vivaldi') return `${chromeBase} Vivaldi/${major}.0.0.0`;
-  if (brand === 'Yandex Browser') return `${chromeBase} YaBrowser/${major}.0.0.0`;
-  return chromeBase;
+/* ---------------------------------------------------------------- *
+ * UA builders
+ * ---------------------------------------------------------------- */
+function buildDesktopUA(seed, platKey) {
+  const chromeMajors = [142, 143, 144, 145];
+  const major = chromeMajors[seed[3] % chromeMajors.length];
+  const osPart = platKey === 'mac' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'Windows NT 10.0; Win64; x64';
+  return `Mozilla/5.0 (${osPart}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
-/**
- * Build deterministic fingerprint for 1 Lakh+ profiles.
- * @param {string} botName
- * @param {{ lowMem?: boolean, browserBrand?: string, proxyGeo?: object }} opts
- */
+function buildMobileUA(dev, seed) {
+  if (dev.name.startsWith('iPhone')) {
+    return `Mozilla/5.0 (${dev.name}; CPU iPhone OS ${dev.uaVer} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1`;
+  }
+  // Android Chrome
+  const chrome = dev.chrome || '132';
+  return `Mozilla/5.0 (Linux; Android ${dev.uaVer}; ${dev.name}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome}.0.0.0 Mobile Safari/537.36`;
+}
+
+/* ---------------------------------------------------------------- *
+ * Core builder
+ * ---------------------------------------------------------------- */
 function buildFingerprint(botName, opts = {}) {
   const seed = hashSeed(botName || 'bot');
 
-  const browserBrand = 'Google Chrome';
-  const brandMeta = getBrandMeta(browserBrand);
-  const engine = 'chromium';
+  // Device class: 60% mobile (YouTube traffic), 40% desktop
+  const isMobile = (seed[0] % 10) < 6;
+  const mobilePlatform = isMobile ? (seed[1] % 3 === 0 ? 'ios' : 'android') : null;
 
-  // Strictly match real host OS so WebGL shader & navigator.platform NEVER mismatch
-  const platKey = process.platform === 'linux' ? 'linux' : process.platform === 'darwin' ? 'mac' : 'win';
+  let browserBrand, engine, channel, chBrand, userAgent;
+  let viewport, deviceScaleFactor, platform, uaPlatform, maxTouchPoints, isMobileFlag, hasTouch;
+  let screen, outerWidth, outerHeight;
+  let hardwareConcurrency, deviceMemory;
+  let webgl;
 
-  const screenPool = platKey === 'mac'
-    ? REAL_DESKTOP_SCREENS.filter((s) => s.taskbar === 25)
-    : REAL_DESKTOP_SCREENS.filter((s) => s.taskbar === 40);
-  const chosenScreen = screenPool[seed[1] % screenPool.length];
+  if (isMobile) {
+    const devPool = MOBILE_DEVICES[mobilePlatform];
+    const dev = devPool[seed[2] % devPool.length];
+    const isIOS = mobilePlatform === 'ios';
 
-  let viewport = { width: chosenScreen.viewW, height: chosenScreen.viewH };
-  if (opts.lowMem || process.env.LOW_MEMORY === 'true') {
-    viewport = { width: 1280, height: 720 };
-  }
+    browserBrand = isIOS ? 'Apple Safari' : 'Google Chrome';
+    engine = isIOS ? 'webkit' : 'chromium';
+    channel = isIOS ? null : 'chrome';
+    chBrand = isIOS ? 'Safari' : 'Google Chrome';
 
-  const plat = PLATFORMS[platKey];
-  const defaultLoc = pick(seed.slice(2), LOCALES);
+    userAgent = buildMobileUA(dev, seed);
+    viewport = { width: dev.w, height: dev.h };
+    deviceScaleFactor = dev.dpr;
+    platform = PLATFORMS[mobilePlatform].platform;
+    uaPlatform = PLATFORMS[mobilePlatform].uaPlatform;
+    maxTouchPoints = 5;
+    isMobileFlag = true;
+    hasTouch = true;
 
-  const timezoneId = (opts.proxyGeo && opts.proxyGeo.timezoneId) || process.env.FP_TIMEZONE || defaultLoc.timezoneId;
-  const locale = (opts.proxyGeo && opts.proxyGeo.locale) || defaultLoc.locale;
-  const languages = locale === 'en-IN' ? ['en-IN', 'en', 'hi'] : [locale, 'en'];
+    screen = {
+      width: dev.w,
+      height: dev.h,
+      availWidth: dev.w,
+      availHeight: dev.h,
+      colorDepth: 24,
+      pixelDepth: 24,
+    };
+    outerWidth = dev.w;
+    outerHeight = dev.h;
 
-  const webglList = WEBGL_BY_OS[platKey];
-  const webgl = webglList[seed[3] % webglList.length];
+    const wg = WEBGL_BY_OS[mobilePlatform];
+    webgl = wg[seed[3] % wg.length];
+    hardwareConcurrency = [4, 6, 8][seed[4] % 3];
+    deviceMemory = 8;
+  } else {
+    const platKey = seed[0] % 5 === 0 ? 'mac' : 'win';
+    browserBrand = 'Google Chrome';
+    engine = 'chromium';
+    channel = 'chrome';
+    chBrand = 'Google Chrome';
 
-  const hardwareConcurrency = [4, 6, 8, 12, 16][seed[4] % 5];
-  const deviceMemory = [4, 8, 8, 16][seed[5] % 4];
-  const deviceScaleFactor = platKey === 'mac' ? 2 : 1;
+    const screenPool = platKey === 'mac'
+      ? REAL_DESKTOP_SCREENS.filter((s) => s.taskbar === 25)
+      : REAL_DESKTOP_SCREENS.filter((s) => s.taskbar === 40);
+    const chosenScreen = screenPool[seed[1] % screenPool.length];
 
-  const canvasNoise = {
-    r: (seed[7] % 3) - 1,
-    g: (seed[8] % 3) - 1,
-    b: (seed[9] % 3) - 1,
-  };
-  const audioNoise = ((seed[10] % 50) + 1) * 0.0000001;
-  const rectNoise = (seed[11] % 3) * 0.05;
+    viewport = { width: chosenScreen.viewW, height: chosenScreen.viewH };
+    if (opts.lowMem || process.env.LOW_MEMORY === 'true') viewport = { width: 1280, height: 720 };
 
-  const ua = buildBrandUserAgent(browserBrand, seed, platKey);
-  const chromeMajorMatch = ua.match(/Chrome\/(\d+)/);
-  const chromeMajor = chromeMajorMatch ? chromeMajorMatch[1] : '132';
+    deviceScaleFactor = platKey === 'mac' ? 2 : 1;
+    platform = PLATFORMS[platKey].platform;
+    uaPlatform = PLATFORMS[platKey].uaPlatform;
+    maxTouchPoints = 0;
+    isMobileFlag = false;
+    hasTouch = false;
 
-  return {
-    botName: botName || 'bot',
-    browserBrand,
-    engine,
-    channel: brandMeta.channel || null,
-    chBrand: brandMeta.chBrand,
-    userAgent: ua,
-    viewport,
-    deviceScaleFactor,
-    locale,
-    timezoneId,
-    languages,
-    geolocation: opts.proxyGeo && opts.proxyGeo.lat ? { latitude: opts.proxyGeo.lat, longitude: opts.proxyGeo.lon } : null,
-    platform: plat.platform,
-    uaPlatform: plat.uaPlatform,
-    hardwareConcurrency,
-    deviceMemory,
-    colorDepth: 24,
-    maxTouchPoints: 0,
-    webgl,
-    colorScheme: seed[6] % 2 === 0 ? 'light' : 'dark',
-    canvasNoise,
-    audioNoise,
-    rectNoise,
-    chromeMajor,
-    screen: {
+    screen = {
       width: chosenScreen.screenW,
       height: chosenScreen.screenH,
       availWidth: chosenScreen.screenW,
       availHeight: chosenScreen.screenH - chosenScreen.taskbar,
       colorDepth: 24,
       pixelDepth: 24,
+    };
+    outerWidth = chosenScreen.screenW;
+    outerHeight = chosenScreen.screenH - chosenScreen.taskbar;
+
+    const wg = WEBGL_BY_OS[platKey];
+    webgl = wg[seed[3] % wg.length];
+    hardwareConcurrency = [4, 6, 8, 12, 16][seed[4] % 5];
+    deviceMemory = [4, 8, 8, 16][seed[5] % 4];
+
+    userAgent = buildDesktopUA(seed, platKey);
+  }
+
+  // Geo lock
+  const geo = resolveGeo(opts, seed);
+  const timezoneId = (opts.proxyGeo && opts.proxyGeo.timezoneId) || geo.timezoneId;
+  const locale = (opts.proxyGeo && opts.proxyGeo.locale) || geo.locale;
+  const languages = geo.languages;
+
+  // Noise
+  const canvasNoise = { r: (seed[7] % 3) - 1, g: (seed[8] % 3) - 1, b: (seed[9] % 3) - 1 };
+  const audioNoise = ((seed[10] % 50) + 1) * 0.0000001;
+  const rectNoise = (seed[11] % 3) * 0.05;
+
+  const chromeMajorMatch = userAgent.match(/Chrome\/(\d+)/);
+  const chromeMajor = chromeMajorMatch ? chromeMajorMatch[1] : '144';
+
+  // Per-bot behaviour seeds (video watch time, scroll, mouse jitter, like prob)
+  const behaviour = {
+    watchSeconds: isMobile ? 25 + (seed[13] % 90) : 40 + (seed[13] % 180),
+    scrollDepth: 300 + (seed[14] % 900),
+    scrollSteps: 2 + (seed[15] % 4),
+    mouseSteps: 12 + (seed[16] % 20),
+    mousePauseMs: 250 + (seed[17] % 600),
+    likeProb: (seed[18] % 100) / 100,
+    skipProb: (seed[19] % 100) / 100,
+    adWaitSeconds: 5 + (seed[20] % 25),
+  };
+
+  return {
+    botName: botName || 'bot',
+    browserBrand,
+    engine,
+    channel,
+    chBrand,
+    userAgent,
+    viewport,
+    deviceScaleFactor,
+    isMobile: isMobileFlag,
+    hasTouch,
+    maxTouchPoints,
+    locale,
+    timezoneId,
+    languages,
+    geolocation:
+      opts.proxyGeo && opts.proxyGeo.lat
+        ? { latitude: opts.proxyGeo.lat, longitude: opts.proxyGeo.lon }
+        : null,
+    platform,
+    uaPlatform,
+    hardwareConcurrency,
+    deviceMemory,
+    colorDepth: 24,
+    webgl,
+    colorScheme: seed[6] % 2 === 0 ? 'light' : 'dark',
+    canvasNoise,
+    audioNoise,
+    rectNoise,
+    chromeMajor,
+    behaviour,
+    screen,
+    outerWidth,
+    outerHeight,
+    battery: {
+      level: 0.4 + (seed[21] % 60) / 100,
+      charging: seed[22] % 2 === 0,
+      chargingTime: (seed[23] % 4) * 900,
+      dischargingTime: 5000 + (seed[24] % 9000),
     },
-    outerWidth: chosenScreen.screenW,
-    outerHeight: chosenScreen.screenH - chosenScreen.taskbar,
+    connection: {
+      effectiveType: ['3g', '4g', '4g'][seed[25] % 3],
+      downlink: 2 + (seed[26] % 40) / 2,
+      rtt: 40 + (seed[27] % 120),
+    },
   };
 }
+
 function contextOptionsFromFp(fp) {
   const opts = {
     userAgent: fp.userAgent,
     viewport: fp.viewport,
+    screen: fp.screen,
     locale: fp.locale,
     timezoneId: fp.timezoneId,
     colorScheme: fp.colorScheme,
     deviceScaleFactor: fp.deviceScaleFactor || 1,
-    isMobile: false,
-    hasTouch: false,
+    isMobile: fp.isMobile,
+    hasTouch: fp.hasTouch,
   };
   if (fp.geolocation) {
     opts.geolocation = fp.geolocation;
@@ -257,196 +337,17 @@ function contextOptionsFromFp(fp) {
 }
 
 function clientHintHeaders(fp) {
-  const major = fp.chromeMajor || '132';
-  const brand = fp.chBrand || fp.browserBrand || 'Google Chrome';
   if (fp.engine === 'firefox' || fp.engine === 'webkit') {
     return { 'Accept-Language': `${fp.languages.join(',')};q=0.9` };
   }
+  const major = fp.chromeMajor || '144';
+  const brand = fp.chBrand || fp.browserBrand || 'Google Chrome';
   return {
     'sec-ch-ua': `"${brand}";v="${major}", "Chromium";v="${major}", "Not_A Brand";v="24"`,
-    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-mobile': fp.isMobile ? '?1' : '?0',
     'sec-ch-ua-platform': fp.uaPlatform || '"Windows"',
     'Accept-Language': `${fp.languages.join(',')};q=0.9`,
   };
-}
-
-function fingerprintInitScript() {
-  return (fpData) => {
-    if (!fpData) return;
-
-    // 1. navigator.webdriver -> strictly false (Real Human Chrome behavior)
-    const hideWebdriver = (obj) => {
-      if (!obj) return;
-      try {
-        Object.defineProperty(obj, 'webdriver', { get: () => false, configurable: true });
-      } catch (_) {}
-    };
-    hideWebdriver(navigator);
-    hideWebdriver(Object.getPrototypeOf(navigator));
-    hideWebdriver(Navigator.prototype);
-
-    // 2. Clean Playwright/Automation globals
-    try {
-      delete window.__playwright;
-      delete window.__pw_manual;
-      delete window.__PW_inspect;
-    } catch (_) {}
-
-    // 3. Chrome runtime objects
-    if (fpData.engine === 'chromium') {
-      window.chrome = window.chrome || {};
-      window.chrome.runtime = window.chrome.runtime || {
-        connect: function () {},
-        sendMessage: function () {},
-        id: undefined,
-      };
-      window.chrome.app = window.chrome.app || {
-        isInstalled: false,
-        getDetails: () => null,
-        getIsInstalled: () => false,
-      };
-    }
-
-    // 4. Permissions query fix
-    try {
-      const origQuery = window.Permissions && Permissions.prototype.query;
-      if (origQuery) {
-        Permissions.prototype.query = function (params) {
-          if (params && params.name === 'notifications') {
-            return Promise.resolve({ state: Notification.permission || 'default', onchange: null });
-          }
-          return origQuery.call(this, params);
-        };
-      }
-    } catch (_) {}
-
-    // 5. Realistic Plugins
-    try {
-      if (!navigator.plugins || navigator.plugins.length === 0) {
-        const pluginData = [
-          { name: 'PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-          { name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-          { name: 'Chromium PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-        ];
-        const fakePlugins = pluginData.map((p) => ({ ...p, length: 1, item: () => null }));
-        fakePlugins.item = (i) => fakePlugins[i] || null;
-        fakePlugins.namedItem = (n) => fakePlugins.find((x) => x.name === n) || null;
-        Object.defineProperty(navigator, 'plugins', { get: () => fakePlugins, configurable: true });
-      }
-    } catch (_) {}
-
-    // 6. Navigator Hardware, Platform, Languages
-    try {
-      Object.defineProperty(navigator, 'languages', { get: () => Object.freeze([...fpData.languages]) });
-      Object.defineProperty(navigator, 'language', { get: () => fpData.languages[0] });
-      Object.defineProperty(navigator, 'platform', { get: () => fpData.platform });
-      Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => fpData.hardwareConcurrency });
-      Object.defineProperty(navigator, 'deviceMemory', { get: () => fpData.deviceMemory });
-      Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 0 });
-      const vendor = fpData.engine === 'webkit' ? 'Apple Computer, Inc.' : fpData.engine === 'firefox' ? '' : 'Google Inc.';
-      Object.defineProperty(navigator, 'vendor', { get: () => vendor });
-    } catch (_) {}
-
-    // 7. WebGL 1 & 2 Vendor/Renderer
-    try {
-      const patchWebGL = (Ctx) => {
-        if (!Ctx) return;
-        const getParam = Ctx.prototype.getParameter;
-        Ctx.prototype.getParameter = function (param) {
-          if (param === 37445) return fpData.webgl.vendor;
-          if (param === 37446) return fpData.webgl.renderer;
-          return getParam.call(this, param);
-        };
-      };
-      patchWebGL(window.WebGLRenderingContext);
-      patchWebGL(window.WebGL2RenderingContext);
-    } catch (_) {}
-
-    // 8. Canvas RGB Subtle Deterministic Noise
-    try {
-      const toDataURL = HTMLCanvasElement.prototype.toDataURL;
-      HTMLCanvasElement.prototype.toDataURL = function () {
-        const ctx = this.getContext('2d');
-        if (ctx && this.width > 0 && this.height > 0) {
-          try {
-            const img = ctx.getImageData(0, 0, Math.min(8, this.width), 1);
-            for (let i = 0; i < img.data.length; i += 4) {
-              img.data[i] = Math.min(255, Math.max(0, img.data[i] + fpData.canvasNoise.r));
-              img.data[i + 1] = Math.min(255, Math.max(0, img.data[i + 1] + fpData.canvasNoise.g));
-              img.data[i + 2] = Math.min(255, Math.max(0, img.data[i + 2] + fpData.canvasNoise.b));
-            }
-            ctx.putImageData(img, 0, 0);
-          } catch (_) {}
-        }
-        return toDataURL.apply(this, arguments);
-      };
-    } catch (_) {}
-
-    // 9. AudioContext Noise
-    try {
-      const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-      if (Offline) {
-        const orig = Offline.prototype.startRendering;
-        Offline.prototype.startRendering = function () {
-          return orig.apply(this, arguments).then((buf) => {
-            try {
-              const ch = buf.getChannelData(0);
-              for (let i = 0; i < Math.min(ch.length, 32); i++) ch[i] += fpData.audioNoise;
-            } catch (_) {}
-            return buf;
-          });
-        };
-      }
-    } catch (_) {}
-
-    // 10. Real Screen & Window Dimensions
-    try {
-      Object.defineProperty(screen, 'width', { get: () => fpData.screen.width });
-      Object.defineProperty(screen, 'height', { get: () => fpData.screen.height });
-      Object.defineProperty(screen, 'availWidth', { get: () => fpData.screen.availWidth });
-      Object.defineProperty(screen, 'availHeight', { get: () => fpData.screen.availHeight });
-      Object.defineProperty(screen, 'colorDepth', { get: () => 24 });
-      Object.defineProperty(screen, 'pixelDepth', { get: () => 24 });
-      Object.defineProperty(window, 'outerWidth', { get: () => fpData.outerWidth });
-      Object.defineProperty(window, 'outerHeight', { get: () => fpData.outerHeight });
-    } catch (_) {}
-  };
-}
-
-/**
- * Human-like Mouse Movement, Smooth Scrolling & Reading Pauses for Playwright Page
- */
-async function simulateHumanBehavior(page, botName = 'bot') {
-  console.log(`[HUMAN] [${botName}] Natural human mouse & scroll simulation start...`);
-  const vp = page.viewportSize() || { width: 1366, height: 768 };
-
-  // Smooth curved mouse steps
-  let curX = Math.floor(vp.width * 0.3);
-  let curY = Math.floor(vp.height * 0.3);
-
-  for (let step = 0; step < 4; step++) {
-    const targetX = Math.floor(Math.random() * (vp.width - 150)) + 75;
-    const targetY = Math.floor(Math.random() * (vp.height - 150)) + 75;
-    await page.mouse.move(targetX, targetY, { steps: 15 + Math.floor(Math.random() * 15) });
-    curX = targetX;
-    curY = targetY;
-    await page.waitForTimeout(300 + Math.floor(Math.random() * 500));
-  }
-
-  // Smooth human-like scroll down and slight scroll up
-  for (let s = 0; s < 3; s++) {
-    const scrollY = 200 + Math.floor(Math.random() * 350);
-    await page.evaluate((y) => window.scrollBy({ top: y, behavior: 'smooth' }), scrollY);
-    await page.waitForTimeout(600 + Math.floor(Math.random() * 700));
-  }
-
-  console.log(`[HUMAN] [${botName}] Human behavior complete.`);
-}
-
-function logFingerprint(fp) {
-  console.log(
-    `[FP] ${fp.botName} → Brand: ${fp.browserBrand} (${fp.engine}) | OS: ${fp.platform} | Screen: ${fp.screen.width}x${fp.screen.height} (View: ${fp.viewport.width}x${fp.viewport.height}) | TZ: ${fp.timezoneId} | GPU: ${fp.webgl.vendor}`
-  );
 }
 
 function initScriptPayload(fp) {
@@ -455,6 +356,7 @@ function initScriptPayload(fp) {
     platform: fp.platform,
     hardwareConcurrency: fp.hardwareConcurrency,
     deviceMemory: fp.deviceMemory,
+    maxTouchPoints: fp.maxTouchPoints,
     webgl: fp.webgl,
     canvasNoise: fp.canvasNoise,
     audioNoise: fp.audioNoise,
@@ -462,7 +364,326 @@ function initScriptPayload(fp) {
     outerWidth: fp.outerWidth,
     outerHeight: fp.outerHeight,
     engine: fp.engine,
+    battery: fp.battery,
+    connection: fp.connection,
   };
+}
+
+function fingerprintInitScript() {
+  return (fpData) => {
+    if (!fpData) return;
+
+    // 1. webdriver = false
+    try {
+      Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false, configurable: true });
+    } catch (_) {}
+
+    // 2. Playwright globals saaf
+    try {
+      delete window.__playwright;
+      delete window.__pw_manual;
+      delete window.__PW_inspect;
+    } catch (_) {}
+
+    // 3. WebGL vendor/renderer
+    try {
+      const patchWebGL = (Ctx) => {
+        if (!Ctx) return;
+        const orig = Ctx.prototype.getParameter;
+        Ctx.prototype.getParameter = new Proxy(orig, {
+          apply(target, thisArg, args) {
+            if (args[0] === 37445) return fpData.webgl.vendor;
+            if (args[0] === 37446) return fpData.webgl.renderer;
+            return Reflect.apply(target, thisArg, args);
+          },
+        });
+      };
+      patchWebGL(window.WebGLRenderingContext);
+      patchWebGL(window.WebGL2RenderingContext);
+    } catch (_) {}
+
+    // 4. Canvas noise
+    try {
+      const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+      HTMLCanvasElement.prototype.toDataURL = new Proxy(origToDataURL, {
+        apply(target, thisArg, args) {
+          try {
+            const ctx = thisArg.getContext('2d');
+            if (ctx && thisArg.width > 0 && thisArg.height > 0) {
+              const img = ctx.getImageData(0, 0, Math.min(4, thisArg.width), 1);
+              for (let i = 0; i < img.data.length; i += 4) {
+                img.data[i] = Math.min(255, Math.max(0, img.data[i] + fpData.canvasNoise.r));
+                img.data[i + 1] = Math.min(255, Math.max(0, img.data[i + 1] + fpData.canvasNoise.g));
+                img.data[i + 2] = Math.min(255, Math.max(0, img.data[i + 2] + fpData.canvasNoise.b));
+              }
+              ctx.putImageData(img, 0, 0);
+            }
+          } catch (_) {}
+          return Reflect.apply(target, thisArg, args);
+        },
+      });
+    } catch (_) {}
+
+    // 5. Audio noise
+    try {
+      const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      if (Offline) {
+        const origStart = Offline.prototype.startRendering;
+        Offline.prototype.startRendering = new Proxy(origStart, {
+          apply(target, thisArg, args) {
+            return Reflect.apply(target, thisArg, args).then((buf) => {
+              try {
+                const ch = buf.getChannelData(0);
+                for (let i = 0; i < Math.min(ch.length, 32); i++) ch[i] += fpData.audioNoise;
+              } catch (_) {}
+              return buf;
+            });
+          },
+        });
+      }
+    } catch (_) {}
+
+    // 6. Screen
+    try {
+      Object.defineProperties(screen, {
+        width: { get: () => fpData.screen.width },
+        height: { get: () => fpData.screen.height },
+        availWidth: { get: () => fpData.screen.availWidth },
+        availHeight: { get: () => fpData.screen.availHeight },
+        colorDepth: { get: () => 24 },
+        pixelDepth: { get: () => 24 },
+      });
+    } catch (_) {}
+
+    // 7. Outer window dimensions
+    try {
+      Object.defineProperties(window, {
+        outerWidth: { get: () => fpData.outerWidth, configurable: true },
+        outerHeight: { get: () => fpData.outerHeight, configurable: true },
+      });
+    } catch (_) {}
+
+    // 8. navigator basics
+    try {
+      Object.defineProperties(navigator, {
+        languages: { get: () => fpData.languages, configurable: true },
+        platform: { get: () => fpData.platform, configurable: true },
+        hardwareConcurrency: { get: () => fpData.hardwareConcurrency, configurable: true },
+        deviceMemory: { get: () => fpData.deviceMemory, configurable: true },
+        maxTouchPoints: { get: () => fpData.maxTouchPoints || 0, configurable: true },
+      });
+    } catch (_) {}
+
+    // 9. WebRTC leak guard — force public IP to proxy (mDNS off, local IP hide)
+    try {
+      const OrigRTCPeerConnection = window.RTCPeerConnection;
+      if (OrigRTCPeerConnection) {
+        const wrap = function (cfg, ...rest) {
+          const pc = new OrigRTCPeerConnection(cfg, ...rest);
+          const origCreate = pc.createOffer.bind(pc);
+          pc.createOffer = function (...a) {
+            return origCreate(...a).then((offer) => {
+              const origSet = pc.setLocalDescription.bind(pc);
+              pc.setLocalDescription = function (desc) {
+                if (desc && desc.sdp) {
+                  desc.sdp = desc.sdp.replace(
+                    /(a=candidate:[^\s]+ \d+ [^\s]+ \d+ )(?:\d+\.\d+\.\d+\.\d+|[\da-f:]+) \d+ typ host/g,
+                    '$1' + 'PROXY_IP' + ' 9 typ host'
+                  );
+                }
+                return origSet(desc);
+              };
+              return offer;
+            });
+          };
+          return pc;
+        };
+        wrap.prototype = OrigRTCPeerConnection.prototype;
+        window.RTCPeerConnection = wrap;
+        window.webkitRTCPeerConnection = wrap;
+      }
+    } catch (_) {}
+
+    // 10. Battery API
+    try {
+      if (navigator.getBattery && fpData.battery) {
+        navigator.getBattery = () => Promise.resolve({
+          level: fpData.battery.level,
+          charging: fpData.battery.charging,
+          chargingTime: fpData.battery.chargingTime,
+          dischargingTime: fpData.battery.dischargingTime,
+          addEventListener() {},
+          removeEventListener() {},
+          onlevelchange: null,
+          onchargingchange: null,
+          onchargingtimechange: null,
+          ondischargingtimechange: null,
+        });
+      }
+    } catch (_) {}
+
+    // 11. NetworkInformation
+    try {
+      if (navigator.connection && fpData.connection) {
+        Object.defineProperties(navigator.connection, {
+          effectiveType: { get: () => fpData.connection.effectiveType, configurable: true },
+          downlink: { get: () => fpData.connection.downlink, configurable: true },
+          rtt: { get: () => fpData.connection.rtt, configurable: true },
+        });
+      }
+    } catch (_) {}
+
+    // 12. mediaDevices enumerateDevices (stable fake devices)
+    try {
+      if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+        navigator.mediaDevices.enumerateDevices = async () => ([
+          { kind: 'audioinput',  label: 'Default - Microphone (Realtek(R) Audio)', deviceId: 'default', groupId: 'grp-a', toJSON() { return this; } },
+          { kind: 'videoinput',  label: 'Integrated Camera', deviceId: 'cam-1', groupId: 'grp-b', toJSON() { return this; } },
+          { kind: 'audiooutput', label: 'Default - Speakers (Realtek(R) Audio)', deviceId: 'default', groupId: 'grp-a', toJSON() { return this; } },
+        ]);
+      }
+    } catch (_) {}
+
+    // 13. plugins + mimeTypes (Chrome-like)
+    try {
+      const fakePlugin = (name, filename, desc) => {
+        const p = Object.create(Plugin.prototype);
+        Object.defineProperties(p, {
+          name: { get: () => name },
+          filename: { get: () => filename },
+          description: { get: () => desc },
+          length: { get: () => 1 },
+        });
+        return p;
+      };
+      const plugins = [
+        fakePlugin('PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
+        fakePlugin('Chrome PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
+        fakePlugin('Chromium PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
+      ];
+      plugins.item = (i) => plugins[i];
+      plugins.namedItem = (n) => plugins.find((p) => p.name === n);
+      Object.defineProperty(navigator, 'plugins', { get: () => plugins, configurable: true });
+    } catch (_) {}
+
+    // 14. Permissions query override (notifications → denied, geolocation → granted if geo)
+    try {
+      const origQuery = navigator.permissions && navigator.permissions.query;
+      if (origQuery) {
+        navigator.permissions.query = (p) => {
+          if (p && p.name === 'notifications') {
+            return Promise.resolve({ state: 'denied', onchange: null });
+          }
+          return origQuery.call(navigator.permissions, p);
+        };
+      }
+    } catch (_) {}
+
+    // 15. speechSynthesis voices (stable, OS-matched count)
+    try {
+      if (window.speechSynthesis) {
+        const voices = [];
+        const base = fpData.engine === 'webkit'
+          ? ['Samantha', 'Alex', 'Daniel']
+          : ['Google US English', 'Microsoft David', 'Microsoft Zira'];
+        base.forEach((name, i) => {
+          voices.push({
+            name, lang: fpData.languages[0], localService: true, default: i === 0,
+            voiceURI: name, toJSON() { return this; },
+          });
+        });
+        speechSynthesis.getVoices = () => voices;
+      }
+    } catch (_) {}
+
+    // 16. Touch events enable (mobile) — spoof ontouchstart + maxTouchPoints
+    try {
+      if ((fpData.maxTouchPoints || 0) > 0) {
+        window.ontouchstart = null;
+        if (!('TouchEvent' in window)) {
+          window.TouchEvent = function TouchEvent() {};
+        }
+      }
+    } catch (_) {}
+
+    // 17. chrome runtime stub
+    try {
+      if (fpData.engine === 'chromium' && !window.chrome) {
+        window.chrome = { runtime: {}, app: { isInstalled: false }, csi() {}, loadTimes() {} };
+      }
+    } catch (_) {}
+  };
+}
+
+/* ---------------------------------------------------------------- *
+ * Per-bot human behaviour (watch time, scroll, mouse, like/skip)
+ * ---------------------------------------------------------------- */
+async function simulateHumanBehavior(page, botName = 'bot', behaviour = {}) {
+  const b = behaviour || {};
+  const vp = page.viewportSize() || { width: 1366, height: 768 };
+  const mouseSteps = b.mouseSteps || 15;
+  const pause = b.mousePauseMs || 400;
+  const scrollSteps = b.scrollSteps || 3;
+  const scrollDepth = b.scrollDepth || 500;
+
+  console.log(`[HUMAN] [${botName}] start (steps=${mouseSteps} pause=${pause} scroll=${scrollSteps}/${scrollDepth})`);
+
+  for (let step = 0; step < 4; step++) {
+    const targetX = Math.floor(Math.random() * (vp.width - 150)) + 75;
+    const targetY = Math.floor(Math.random() * (vp.height - 150)) + 75;
+    await page.mouse.move(targetX, targetY, { steps: mouseSteps });
+    await page.waitForTimeout(pause + Math.floor(Math.random() * 400));
+  }
+
+  const perStep = Math.floor(scrollDepth / scrollSteps);
+  for (let s = 0; s < scrollSteps; s++) {
+    await page.evaluate((y) => window.scrollBy({ top: y, behavior: 'smooth' }), perStep);
+    await page.waitForTimeout(600 + Math.floor(Math.random() * 700));
+  }
+
+  // Random like / skip
+  if (Math.random() < (b.likeProb || 0)) {
+    try {
+      await page.evaluate(() => {
+        const likeBtn = document.querySelector('like-button-view-model button, #segmented-like-button button');
+        if (likeBtn) likeBtn.click();
+      });
+      console.log(`[HUMAN] [${botName}] liked`);
+    } catch (_) {}
+  }
+
+  console.log(`[HUMAN] [${botName}] done`);
+}
+
+function logFingerprint(fp) {
+  console.log(
+    `[FP] ${fp.botName} → ${fp.isMobile ? 'MOBILE' : 'DESKTOP'} | ${fp.browserBrand} (${fp.engine}) | OS: ${fp.platform} | Screen: ${fp.screen.width}x${fp.screen.height} (View: ${fp.viewport.width}x${fp.viewport.height}) | TZ: ${fp.timezoneId} | Locale: ${fp.locale} | GPU: ${fp.webgl.renderer.slice(0, 40)}`
+  );
+}
+
+async function humanClick(page, locator, fp = {}) {
+  try {
+    const box = await locator.boundingBox().catch(() => null);
+    if (!box) {
+      await locator.click({ force: true }).catch(() => {});
+      return;
+    }
+    const x = box.x + box.width * (0.3 + Math.random() * 0.4);
+    const y = box.y + box.height * (0.3 + Math.random() * 0.4);
+    await page.mouse.move(x, y, { steps: fp.mouseSteps || 12 }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 120 + Math.random() * 250));
+    await locator.click({ force: true }).catch(() => {});
+  } catch (_) {}
+}
+
+async function humanScroll(page, distance = 400) {
+  try {
+    const d = Math.max(80, Math.min(1200, Number(distance) || 400));
+    await page.evaluate((px) => {
+      window.scrollBy({ top: px, behavior: 'smooth' });
+    }, d).catch(() => {});
+    await new Promise((r) => setTimeout(r, 500 + Math.random() * 600));
+  } catch (_) {}
 }
 
 module.exports = {
@@ -472,9 +693,11 @@ module.exports = {
   logFingerprint,
   clientHintHeaders,
   initScriptPayload,
+  humanClick,
+  humanScroll,
   simulateHumanBehavior,
-  BROWSER_BRANDS,
-  pickStableBrowserBrand,
-  getEngineForBrand,
-  getBrandMeta,
+  GEO_MAP,
+  resolveGeo,
+  LOCALES,
+  PLATFORMS,
 };
