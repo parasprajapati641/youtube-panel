@@ -1,12 +1,27 @@
-/**
- * Per-bot / per-view-profile browser fingerprint spoofing for Playwright.
- * v3 — Desktop + Mobile (iOS/Android), geo-locked locales, WebRTC leak guard,
- * BotGuard-safe hooks, 1L+ deterministic profiles.
- */
-
 'use strict';
 
 const crypto = require('crypto');
+const { execFileSync } = require('child_process');
+const { findChromePath } = require('./browser.util');
+
+let _cachedChromeMajor = null;
+let _cachedChromeMajorAt = 0;
+
+function detectChromeMajor() {
+  if (_cachedChromeMajor && Date.now() - _cachedChromeMajorAt < 24 * 3600 * 1000) {
+    return _cachedChromeMajor;
+  }
+  let major = parseInt(process.env.CHROME_MAJOR_FALLBACK || '144', 10) || 144;
+  try {
+    const bin = findChromePath() || 'google-chrome';
+    const out = execFileSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
+    const m = String(out || '').match(/(\d+)\.\d+\.\d+/);
+    if (m) major = parseInt(m[1], 10) || major;
+  } catch (_) {}
+  _cachedChromeMajor = major;
+  _cachedChromeMajorAt = Date.now();
+  return major;
+}
 
 function hashSeed(str) {
   return crypto.createHash('sha256').update(String(str || 'default')).digest();
@@ -22,30 +37,62 @@ function pick(seed, arr) {
 }
 
 /* ---------------------------------------------------------------- *
- * GEO → locale/timezone (proxy country par thi force thay)
+ * GEO → locale / timezone / languages (World + US/UK/CA/IN)
  * ---------------------------------------------------------------- */
 const GEO_MAP = {
   US: { locale: 'en-US', timezoneId: 'America/New_York', languages: ['en-US', 'en'] },
   US_W: { locale: 'en-US', timezoneId: 'America/Los_Angeles', languages: ['en-US', 'en'] },
   UK: { locale: 'en-GB', timezoneId: 'Europe/London', languages: ['en-GB', 'en'] },
+  GB: { locale: 'en-GB', timezoneId: 'Europe/London', languages: ['en-GB', 'en'] },
   CA: { locale: 'en-CA', timezoneId: 'America/Toronto', languages: ['en-CA', 'en', 'fr-CA'] },
   IN: { locale: 'en-IN', timezoneId: 'Asia/Kolkata', languages: ['en-IN', 'en', 'hi'] },
   AU: { locale: 'en-AU', timezoneId: 'Australia/Sydney', languages: ['en-AU', 'en'] },
+  NZ: { locale: 'en-NZ', timezoneId: 'Pacific/Auckland', languages: ['en-NZ', 'en'] },
+  IE: { locale: 'en-IE', timezoneId: 'Europe/Dublin', languages: ['en-IE', 'en'] },
+  SG: { locale: 'en-SG', timezoneId: 'Asia/Singapore', languages: ['en-SG', 'en'] },
+  DE: { locale: 'de-DE', timezoneId: 'Europe/Berlin', languages: ['de-DE', 'de', 'en'] },
+  FR: { locale: 'fr-FR', timezoneId: 'Europe/Paris', languages: ['fr-FR', 'fr', 'en'] },
+  NL: { locale: 'nl-NL', timezoneId: 'Europe/Amsterdam', languages: ['nl-NL', 'nl', 'en'] },
+  SE: { locale: 'sv-SE', timezoneId: 'Europe/Stockholm', languages: ['sv-SE', 'sv', 'en'] },
+  NO: { locale: 'nb-NO', timezoneId: 'Europe/Oslo', languages: ['nb-NO', 'nb', 'en'] },
+  DK: { locale: 'da-DK', timezoneId: 'Europe/Copenhagen', languages: ['da-DK', 'da', 'en'] },
+  FI: { locale: 'fi-FI', timezoneId: 'Europe/Helsinki', languages: ['fi-FI', 'fi', 'en'] },
+  CH: { locale: 'de-CH', timezoneId: 'Europe/Zurich', languages: ['de-CH', 'de', 'en'] },
+  AT: { locale: 'de-AT', timezoneId: 'Europe/Vienna', languages: ['de-AT', 'de', 'en'] },
+  BE: { locale: 'nl-BE', timezoneId: 'Europe/Brussels', languages: ['nl-BE', 'nl', 'en'] },
+  AE: { locale: 'en-AE', timezoneId: 'Asia/Dubai', languages: ['en-AE', 'en', 'ar'] },
+  JP: { locale: 'ja-JP', timezoneId: 'Asia/Tokyo', languages: ['ja-JP', 'ja', 'en'] },
+  KR: { locale: 'ko-KR', timezoneId: 'Asia/Seoul', languages: ['ko-KR', 'ko', 'en'] },
+  BR: { locale: 'pt-BR', timezoneId: 'America/Sao_Paulo', languages: ['pt-BR', 'pt', 'en'] },
+  MX: { locale: 'es-MX', timezoneId: 'America/Mexico_City', languages: ['es-MX', 'es', 'en'] },
+  ID: { locale: 'id-ID', timezoneId: 'Asia/Jakarta', languages: ['id-ID', 'id', 'en'] },
+  MY: { locale: 'ms-MY', timezoneId: 'Asia/Kuala_Lumpur', languages: ['ms-MY', 'ms', 'en'] },
+  PH: { locale: 'en-PH', timezoneId: 'Asia/Manila', languages: ['en-PH', 'en'] },
+  TH: { locale: 'th-TH', timezoneId: 'Asia/Bangkok', languages: ['th-TH', 'th', 'en'] },
+  VN: { locale: 'vi-VN', timezoneId: 'Asia/Ho_Chi_Minh', languages: ['vi-VN', 'vi', 'en'] },
+  TW: { locale: 'zh-TW', timezoneId: 'Asia/Taipei', languages: ['zh-TW', 'zh', 'en'] },
+  HK: { locale: 'zh-HK', timezoneId: 'Asia/Hong_Kong', languages: ['zh-HK', 'zh', 'en'] },
+  TR: { locale: 'tr-TR', timezoneId: 'Europe/Istanbul', languages: ['tr-TR', 'tr', 'en'] },
+  ZA: { locale: 'en-ZA', timezoneId: 'Africa/Johannesburg', languages: ['en-ZA', 'en'] },
+  SA: { locale: 'ar-SA', timezoneId: 'Asia/Riyadh', languages: ['ar-SA', 'ar', 'en'] },
+  PL: { locale: 'pl-PL', timezoneId: 'Europe/Warsaw', languages: ['pl-PL', 'pl', 'en'] },
+  ES: { locale: 'es-ES', timezoneId: 'Europe/Madrid', languages: ['es-ES', 'es', 'en'] },
+  IT: { locale: 'it-IT', timezoneId: 'Europe/Rome', languages: ['it-IT', 'it', 'en'] },
 };
 
 function resolveGeo(opts, seed) {
-  const country = (opts.proxyGeo && opts.proxyGeo.country) || process.env.FP_COUNTRY;
+  const country = (opts.proxyGeo && opts.proxyGeo.country) || opts.country || process.env.FP_COUNTRY;
   if (country) {
     const key = String(country).toUpperCase();
     if (GEO_MAP[key]) return GEO_MAP[key];
     if (key === 'US') return GEO_MAP.US;
   }
-  const weighted = ['US', 'US', 'US_W', 'UK', 'UK', 'CA', 'CA', 'IN', 'AU'];
-  return GEO_MAP[weighted[seed[12] % weighted.length]];
+  const weighted = ['US', 'US', 'US_W', 'UK', 'GB', 'CA', 'CA', 'IN', 'IN', 'AU', 'DE', 'FR', 'SG', 'AE', 'JP', 'BR'];
+  return GEO_MAP[weighted[seed[12] % weighted.length]] || GEO_MAP.US;
 }
 
 /* ---------------------------------------------------------------- *
- * Mobile devices (US/UK/CA common models)
+ * Mobile devices (iOS + Android)
  * ---------------------------------------------------------------- */
 const MOBILE_DEVICES = {
   ios: [
@@ -60,14 +107,14 @@ const MOBILE_DEVICES = {
     { name: 'iPhone 12 Pro Max', uaVer: '15_4', w: 428, h: 926, dpr: 3 },
   ],
   android: [
-    { name: 'Samsung Galaxy S24 Ultra', uaVer: '14', chrome: '135', w: 412, h: 915, dpr: 3.5 },
-    { name: 'Samsung Galaxy S24',       uaVer: '14', chrome: '135', w: 360, h: 780, dpr: 3 },
-    { name: 'Samsung Galaxy S23',       uaVer: '13', chrome: '132', w: 360, h: 780, dpr: 3 },
-    { name: 'Google Pixel 8 Pro',       uaVer: '14', chrome: '134', w: 412, h: 915, dpr: 2.625 },
-    { name: 'Google Pixel 8',           uaVer: '14', chrome: '133', w: 412, h: 915, dpr: 2.625 },
-    { name: 'Google Pixel 7',           uaVer: '13', chrome: '130', w: 412, h: 915, dpr: 2.625 },
-    { name: 'OnePlus 12',               uaVer: '14', chrome: '132', w: 412, h: 915, dpr: 3 },
-    { name: 'Xiaomi 14',                uaVer: '14', chrome: '131', w: 393, h: 873, dpr: 3 },
+    { name: 'Samsung Galaxy S24 Ultra', uaVer: '14', w: 412, h: 915, dpr: 3.5 },
+    { name: 'Samsung Galaxy S24',       uaVer: '14', w: 360, h: 780, dpr: 3 },
+    { name: 'Samsung Galaxy S23',       uaVer: '13', w: 360, h: 780, dpr: 3 },
+    { name: 'Google Pixel 8 Pro',       uaVer: '14', w: 412, h: 915, dpr: 2.625 },
+    { name: 'Google Pixel 8',           uaVer: '14', w: 412, h: 915, dpr: 2.625 },
+    { name: 'Google Pixel 7',           uaVer: '13', w: 412, h: 915, dpr: 2.625 },
+    { name: 'OnePlus 12',               uaVer: '14', w: 412, h: 915, dpr: 3 },
+    { name: 'Xiaomi 14',                uaVer: '14', w: 393, h: 873, dpr: 3 },
   ],
 };
 
@@ -98,7 +145,6 @@ const WEBGL_BY_OS = {
     { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)' },
     { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)' },
   ],
-  // Mobile GPUs — Adreno / Mali / Apple A-series
   ios: [
     { vendor: 'Apple Inc.', renderer: 'Apple GPU' },
     { vendor: 'Apple Inc.', renderer: 'Apple A16 GPU' },
@@ -112,9 +158,6 @@ const WEBGL_BY_OS = {
   ],
 };
 
-/* ---------------------------------------------------------------- *
- * Locales (fallback pool)
- * ---------------------------------------------------------------- */
 const LOCALES = [
   { locale: 'en-US', timezoneId: 'America/New_York', languages: ['en-US', 'en'] },
   { locale: 'en-GB', timezoneId: 'Europe/London', languages: ['en-GB', 'en'] },
@@ -123,9 +166,6 @@ const LOCALES = [
   { locale: 'en-CA', timezoneId: 'America/Toronto', languages: ['en-CA', 'en'] },
 ];
 
-/* ---------------------------------------------------------------- *
- * Platforms
- * ---------------------------------------------------------------- */
 const PLATFORMS = {
   win: { platform: 'Win32', oscpu: 'Windows NT 10.0; Win64; x64', uaPlatform: '"Windows"' },
   mac: { platform: 'MacIntel', oscpu: 'Intel Mac OS X 10_15_7', uaPlatform: '"macOS"' },
@@ -133,32 +173,49 @@ const PLATFORMS = {
   android: { platform: 'Linux armv8l', oscpu: 'Linux armv8l', uaPlatform: '"Android"' },
 };
 
-/* ---------------------------------------------------------------- *
- * UA builders
- * ---------------------------------------------------------------- */
-function buildDesktopUA(seed, platKey) {
-  const chromeMajors = [142, 143, 144, 145];
-  const major = chromeMajors[seed[3] % chromeMajors.length];
+function buildDesktopUA(seed, platKey, major) {
   const osPart = platKey === 'mac' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'Windows NT 10.0; Win64; x64';
   return `Mozilla/5.0 (${osPart}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
-function buildMobileUA(dev, seed) {
+function buildMobileUA(dev, seed, major) {
   if (dev.name.startsWith('iPhone')) {
     return `Mozilla/5.0 (${dev.name}; CPU iPhone OS ${dev.uaVer} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1`;
   }
-  // Android Chrome
-  const chrome = dev.chrome || '132';
-  return `Mozilla/5.0 (Linux; Android ${dev.uaVer}; ${dev.name}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome}.0.0.0 Mobile Safari/537.36`;
+  return `Mozilla/5.0 (Linux; Android ${dev.uaVer}; ${dev.name}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Mobile Safari/537.36`;
 }
 
-/* ---------------------------------------------------------------- *
- * Core builder
- * ---------------------------------------------------------------- */
-function buildFingerprint(botName, opts = {}) {
-  const seed = hashSeed(botName || 'bot');
+function computeFpHash(fp) {
+  return crypto
+    .createHash('sha256')
+    .update(
+      [
+        fp.botName,
+        fp.userAgent,
+        fp.viewport.width,
+        fp.viewport.height,
+        fp.deviceScaleFactor,
+        fp.locale,
+        fp.timezoneId,
+        fp.platform,
+        fp.hardwareConcurrency,
+        fp.deviceMemory,
+        fp.webgl.vendor,
+        fp.webgl.renderer,
+        fp.canvasNoise.r,
+        fp.canvasNoise.g,
+        fp.canvasNoise.b,
+        fp.audioNoise,
+      ].join('|')
+    )
+    .digest('hex');
+}
 
-  // Device class: 60% mobile (YouTube traffic), 40% desktop
+function buildFingerprint(botName, opts = {}) {
+  const seedStr = `${botName || 'bot'}`;
+  const seed = hashSeed(seedStr);
+  const detectedMajor = detectChromeMajor();
+
   const isMobile = (seed[0] % 10) < 6;
   const mobilePlatform = isMobile ? (seed[1] % 3 === 0 ? 'ios' : 'android') : null;
 
@@ -178,7 +235,7 @@ function buildFingerprint(botName, opts = {}) {
     channel = isIOS ? null : 'chrome';
     chBrand = isIOS ? 'Safari' : 'Google Chrome';
 
-    userAgent = buildMobileUA(dev, seed);
+    userAgent = buildMobileUA(dev, seed, detectedMajor);
     viewport = { width: dev.w, height: dev.h };
     deviceScaleFactor = dev.dpr;
     platform = PLATFORMS[mobilePlatform].platform;
@@ -201,7 +258,7 @@ function buildFingerprint(botName, opts = {}) {
     const wg = WEBGL_BY_OS[mobilePlatform];
     webgl = wg[seed[3] % wg.length];
     hardwareConcurrency = [4, 6, 8][seed[4] % 3];
-    deviceMemory = 8;
+    deviceMemory = [4, 6, 8][seed[5] % 3];
   } else {
     const platKey = seed[0] % 5 === 0 ? 'mac' : 'win';
     browserBrand = 'Google Chrome';
@@ -240,26 +297,24 @@ function buildFingerprint(botName, opts = {}) {
     hardwareConcurrency = [4, 6, 8, 12, 16][seed[4] % 5];
     deviceMemory = [4, 8, 8, 16][seed[5] % 4];
 
-    userAgent = buildDesktopUA(seed, platKey);
+    userAgent = buildDesktopUA(seed, platKey, detectedMajor);
   }
 
-  // Geo lock
   const geo = resolveGeo(opts, seed);
   const timezoneId = (opts.proxyGeo && opts.proxyGeo.timezoneId) || geo.timezoneId;
   const locale = (opts.proxyGeo && opts.proxyGeo.locale) || geo.locale;
   const languages = geo.languages;
 
-  // Noise
   const canvasNoise = { r: (seed[7] % 3) - 1, g: (seed[8] % 3) - 1, b: (seed[9] % 3) - 1 };
   const audioNoise = ((seed[10] % 50) + 1) * 0.0000001;
   const rectNoise = (seed[11] % 3) * 0.05;
 
-  const chromeMajorMatch = userAgent.match(/Chrome\/(\d+)/);
-  const chromeMajor = chromeMajorMatch ? chromeMajorMatch[1] : '144';
+  const chromeMajor = String(detectedMajor);
+  const volumeLevel = Number((0.25 + ((seed[28] % 75) / 100)).toFixed(2));
+  const persona = ['watcher', 'skipper', 'scroller', 'searcher'][seed[29] % 4];
 
-  // Per-bot behaviour seeds (video watch time, scroll, mouse jitter, like prob)
   const behaviour = {
-    watchSeconds: isMobile ? 25 + (seed[13] % 90) : 40 + (seed[13] % 180),
+    watchSeconds: isMobile ? 35 + (seed[13] % 110) : 50 + (seed[13] % 160),
     scrollDepth: 300 + (seed[14] % 900),
     scrollSteps: 2 + (seed[15] % 4),
     mouseSteps: 12 + (seed[16] % 20),
@@ -267,10 +322,16 @@ function buildFingerprint(botName, opts = {}) {
     likeProb: (seed[18] % 100) / 100,
     skipProb: (seed[19] % 100) / 100,
     adWaitSeconds: 5 + (seed[20] % 25),
+    doPause: (seed[30] % 100) < 45,
+    doSeek: (seed[31] % 100) < 28,
+    doScrollComments: (seed[31] % 100) < 60,
+    typoChance: (seed[11] % 9) / 100,
   };
 
-  return {
+  const fp = {
     botName: botName || 'bot',
+    seed: seedStr,
+    persona,
     browserBrand,
     engine,
     channel,
@@ -299,6 +360,7 @@ function buildFingerprint(botName, opts = {}) {
     audioNoise,
     rectNoise,
     chromeMajor,
+    volumeLevel,
     behaviour,
     screen,
     outerWidth,
@@ -315,6 +377,9 @@ function buildFingerprint(botName, opts = {}) {
       rtt: 40 + (seed[27] % 120),
     },
   };
+
+  fp.fpHash = computeFpHash(fp);
+  return fp;
 }
 
 function contextOptionsFromFp(fp) {
@@ -340,7 +405,7 @@ function clientHintHeaders(fp) {
   if (fp.engine === 'firefox' || fp.engine === 'webkit') {
     return { 'Accept-Language': `${fp.languages.join(',')};q=0.9` };
   }
-  const major = fp.chromeMajor || '144';
+  const major = fp.chromeMajor || String(detectChromeMajor());
   const brand = fp.chBrand || fp.browserBrand || 'Google Chrome';
   return {
     'sec-ch-ua': `"${brand}";v="${major}", "Chromium";v="${major}", "Not_A Brand";v="24"`,
@@ -373,19 +438,16 @@ function fingerprintInitScript() {
   return (fpData) => {
     if (!fpData) return;
 
-    // 1. webdriver = false
     try {
       Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false, configurable: true });
     } catch (_) {}
 
-    // 2. Playwright globals saaf
     try {
       delete window.__playwright;
       delete window.__pw_manual;
       delete window.__PW_inspect;
     } catch (_) {}
 
-    // 3. WebGL vendor/renderer
     try {
       const patchWebGL = (Ctx) => {
         if (!Ctx) return;
@@ -402,7 +464,6 @@ function fingerprintInitScript() {
       patchWebGL(window.WebGL2RenderingContext);
     } catch (_) {}
 
-    // 4. Canvas noise
     try {
       const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
       HTMLCanvasElement.prototype.toDataURL = new Proxy(origToDataURL, {
@@ -424,7 +485,6 @@ function fingerprintInitScript() {
       });
     } catch (_) {}
 
-    // 5. Audio noise
     try {
       const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
       if (Offline) {
@@ -443,7 +503,6 @@ function fingerprintInitScript() {
       }
     } catch (_) {}
 
-    // 6. Screen
     try {
       Object.defineProperties(screen, {
         width: { get: () => fpData.screen.width },
@@ -455,7 +514,6 @@ function fingerprintInitScript() {
       });
     } catch (_) {}
 
-    // 7. Outer window dimensions
     try {
       Object.defineProperties(window, {
         outerWidth: { get: () => fpData.outerWidth, configurable: true },
@@ -463,7 +521,6 @@ function fingerprintInitScript() {
       });
     } catch (_) {}
 
-    // 8. navigator basics
     try {
       Object.defineProperties(navigator, {
         languages: { get: () => fpData.languages, configurable: true },
@@ -474,7 +531,6 @@ function fingerprintInitScript() {
       });
     } catch (_) {}
 
-    // 9. WebRTC leak guard — force public IP to proxy (mDNS off, local IP hide)
     try {
       const OrigRTCPeerConnection = window.RTCPeerConnection;
       if (OrigRTCPeerConnection) {
@@ -504,7 +560,6 @@ function fingerprintInitScript() {
       }
     } catch (_) {}
 
-    // 10. Battery API
     try {
       if (navigator.getBattery && fpData.battery) {
         navigator.getBattery = () => Promise.resolve({
@@ -522,7 +577,6 @@ function fingerprintInitScript() {
       }
     } catch (_) {}
 
-    // 11. NetworkInformation
     try {
       if (navigator.connection && fpData.connection) {
         Object.defineProperties(navigator.connection, {
@@ -533,7 +587,6 @@ function fingerprintInitScript() {
       }
     } catch (_) {}
 
-    // 12. mediaDevices enumerateDevices (stable fake devices)
     try {
       if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
         navigator.mediaDevices.enumerateDevices = async () => ([
@@ -544,7 +597,6 @@ function fingerprintInitScript() {
       }
     } catch (_) {}
 
-    // 13. plugins + mimeTypes (Chrome-like)
     try {
       const fakePlugin = (name, filename, desc) => {
         const p = Object.create(Plugin.prototype);
@@ -566,7 +618,6 @@ function fingerprintInitScript() {
       Object.defineProperty(navigator, 'plugins', { get: () => plugins, configurable: true });
     } catch (_) {}
 
-    // 14. Permissions query override (notifications → denied, geolocation → granted if geo)
     try {
       const origQuery = navigator.permissions && navigator.permissions.query;
       if (origQuery) {
@@ -579,7 +630,6 @@ function fingerprintInitScript() {
       }
     } catch (_) {}
 
-    // 15. speechSynthesis voices (stable, OS-matched count)
     try {
       if (window.speechSynthesis) {
         const voices = [];
@@ -596,7 +646,6 @@ function fingerprintInitScript() {
       }
     } catch (_) {}
 
-    // 16. Touch events enable (mobile) — spoof ontouchstart + maxTouchPoints
     try {
       if ((fpData.maxTouchPoints || 0) > 0) {
         window.ontouchstart = null;
@@ -606,7 +655,6 @@ function fingerprintInitScript() {
       }
     } catch (_) {}
 
-    // 17. chrome runtime stub
     try {
       if (fpData.engine === 'chromium' && !window.chrome) {
         window.chrome = { runtime: {}, app: { isInstalled: false }, csi() {}, loadTimes() {} };
@@ -615,11 +663,10 @@ function fingerprintInitScript() {
   };
 }
 
-/* ---------------------------------------------------------------- *
- * Per-bot human behaviour (watch time, scroll, mouse, like/skip)
- * ---------------------------------------------------------------- */
-async function simulateHumanBehavior(page, botName = 'bot', behaviour = {}) {
-  const b = behaviour || {};
+async function simulateHumanBehavior(page, botNameOrFp = 'bot', behaviour = {}) {
+  const isFpObj = typeof botNameOrFp === 'object' && botNameOrFp !== null;
+  const botName = isFpObj ? (botNameOrFp.botName || 'bot') : (botNameOrFp || 'bot');
+  const b = (isFpObj ? botNameOrFp.behaviour : behaviour) || {};
   const vp = page.viewportSize() || { width: 1366, height: 768 };
   const mouseSteps = b.mouseSteps || 15;
   const pause = b.mousePauseMs || 400;
@@ -629,19 +676,18 @@ async function simulateHumanBehavior(page, botName = 'bot', behaviour = {}) {
   console.log(`[HUMAN] [${botName}] start (steps=${mouseSteps} pause=${pause} scroll=${scrollSteps}/${scrollDepth})`);
 
   for (let step = 0; step < 4; step++) {
-    const targetX = Math.floor(Math.random() * (vp.width - 150)) + 75;
-    const targetY = Math.floor(Math.random() * (vp.height - 150)) + 75;
-    await page.mouse.move(targetX, targetY, { steps: mouseSteps });
-    await page.waitForTimeout(pause + Math.floor(Math.random() * 400));
+    const targetX = Math.floor(Math.random() * Math.max(120, vp.width - 150)) + 75;
+    const targetY = Math.floor(Math.random() * Math.max(120, vp.height - 150)) + 75;
+    await page.mouse.move(targetX, targetY, { steps: mouseSteps }).catch(() => {});
+    await page.waitForTimeout(pause + Math.floor(Math.random() * 400)).catch(() => {});
   }
 
   const perStep = Math.floor(scrollDepth / scrollSteps);
   for (let s = 0; s < scrollSteps; s++) {
-    await page.evaluate((y) => window.scrollBy({ top: y, behavior: 'smooth' }), perStep);
-    await page.waitForTimeout(600 + Math.floor(Math.random() * 700));
+    await page.evaluate((y) => window.scrollBy({ top: y, behavior: 'smooth' }), perStep).catch(() => {});
+    await page.waitForTimeout(600 + Math.floor(Math.random() * 700)).catch(() => {});
   }
 
-  // Random like / skip
   if (Math.random() < (b.likeProb || 0)) {
     try {
       await page.evaluate(() => {
@@ -656,8 +702,9 @@ async function simulateHumanBehavior(page, botName = 'bot', behaviour = {}) {
 }
 
 function logFingerprint(fp) {
+  const hashTag = fp.fpHash ? ` | Hash: ${fp.fpHash.slice(0, 10)}` : '';
   console.log(
-    `[FP] ${fp.botName} → ${fp.isMobile ? 'MOBILE' : 'DESKTOP'} | ${fp.browserBrand} (${fp.engine}) | OS: ${fp.platform} | Screen: ${fp.screen.width}x${fp.screen.height} (View: ${fp.viewport.width}x${fp.viewport.height}) | TZ: ${fp.timezoneId} | Locale: ${fp.locale} | GPU: ${fp.webgl.renderer.slice(0, 40)}`
+    `[FP] ${fp.botName} → ${fp.isMobile ? 'MOBILE' : 'DESKTOP'} | ${fp.browserBrand} (${fp.engine} v${fp.chromeMajor || '?'}) | OS: ${fp.platform} | Screen: ${fp.screen.width}x${fp.screen.height} (View: ${fp.viewport.width}x${fp.viewport.height}) | TZ: ${fp.timezoneId} | Locale: ${fp.locale} | GPU: ${fp.webgl.renderer.slice(0, 40)}${hashTag}`
   );
 }
 
@@ -687,6 +734,7 @@ async function humanScroll(page, distance = 400) {
 }
 
 module.exports = {
+  detectChromeMajor,
   buildFingerprint,
   contextOptionsFromFp,
   fingerprintInitScript,
