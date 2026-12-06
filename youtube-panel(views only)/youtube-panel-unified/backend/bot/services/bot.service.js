@@ -508,50 +508,35 @@ class BotService {
     }
   }
 
-  async _recoverFromError(state, maxTries = 4) {
-    const { context, meta, videoId, fp, label } = state;
-    const preferReloadFirst = Math.random() < 0.5;
-    const order = preferReloadFirst ? ['reload', 'newtab'] : ['newtab', 'reload'];
+  async _recoverFromError(state, maxTries = 2) {
+    const { context, videoId, fp, label } = state;
+    const tries = Math.min(2, Math.max(1, maxTries));
+    const directWatchUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : 'https://www.youtube.com/';
 
-    for (let attempt = 1; attempt <= maxTries; attempt++) {
+    for (let attempt = 1; attempt <= tries; attempt++) {
       const errKind = await this._detectPageError(state.page);
       if (!errKind) return true;
 
-      const action = order[(attempt - 1) % order.length];
-      console.log(`[RECOVER] [${label}] try=${attempt}/${maxTries} err=${errKind} action=${action}`);
+      console.log(`[RECOVER] [${label}] try=${attempt}/${tries} err=${errKind} action=direct_watch`);
 
-      if (action === 'reload' && state.page && !state.page.isClosed()) {
-        try {
-          await state.page.reload({ waitUntil: 'domcontentloaded', timeout: navTimeout() });
-          await sleep(2200 + Math.random() * 1800);
-          await this._dismissBanners(state.page);
-          await sleep(1000);
-          await state.page.locator('#movie_player, video').first().click({ force: true }).catch(() => {});
-          await sleep(2200);
-          if (!(await this._detectPageError(state.page))) return true;
-        } catch (_) {}
-      } else {
-        try {
-          const oldPage = state.page;
-          const freshPage = await context.newPage();
+      try {
+        if (!state.page || state.page.isClosed()) {
+          state.page = await context.newPage();
           await context.setExtraHTTPHeaders(clientHintHeaders(fp)).catch(() => {});
-          state.page = freshPage;
-          if (oldPage && !oldPage.isClosed()) {
-            await oldPage.close().catch(() => {});
-          }
+        }
+        if (attempt === 1 && state.page.url().includes('watch?v=')) {
+          await state.page.reload({ waitUntil: 'domcontentloaded', timeout: navTimeout() }).catch(() => {});
+        } else {
+          await state.page.goto(directWatchUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout() }).catch(() => {});
+        }
+        await sleep(1800 + Math.random() * 1200);
+        await this._dismissBanners(state.page);
+        await state.page.locator('#movie_player, video').first().click({ force: true }).catch(() => {});
+        await sleep(1600);
+        if (!(await this._detectPageError(state.page))) return true;
+      } catch (_) {}
 
-          await freshPage.goto('https://www.youtube.com/', { waitUntil: 'domcontentloaded', timeout: navTimeout() }).catch(() => {});
-          await sleep(1600 + Math.random() * 1400);
-          await this._dismissBanners(freshPage);
-          await humanScroll(freshPage, 200 + Math.random() * 350);
-
-          const reached = await this._navigateTrusted(freshPage, meta, videoId, fp);
-          await sleep(1400);
-          if (reached && !(await this._detectPageError(freshPage))) return true;
-        } catch (_) {}
-      }
-
-      await sleep(1000 + Math.random() * 1200);
+      await sleep(900 + Math.random() * 800);
     }
 
     return !(await this._detectPageError(state.page));
@@ -732,19 +717,19 @@ class BotService {
     ];
 
     let input = page.locator(inputSelectors.join(', ')).first();
-    if (!(await input.isVisible({ timeout: 2500 }).catch(() => false))) {
+    if (!(await input.isVisible({ timeout: 1500 }).catch(() => false))) {
       for (const btnSel of openBtns) {
         const btn = page.locator(btnSel).first();
-        if (await btn.isVisible({ timeout: 1000 }).catch(() => false)) {
-          await btn.click({ timeout: 2500 }).catch(() => {});
-          await sleep(600);
+        if (await btn.isVisible({ timeout: 700 }).catch(() => false)) {
+          await btn.click({ timeout: 2000 }).catch(() => {});
+          await sleep(450);
           input = page.locator(inputSelectors.join(', ')).first();
-          if (await input.isVisible({ timeout: 2000 }).catch(() => false)) break;
+          if (await input.isVisible({ timeout: 1200 }).catch(() => false)) break;
         }
       }
     }
 
-    if (!(await input.isVisible({ timeout: 3500 }).catch(() => false))) {
+    if (!(await input.isVisible({ timeout: 1500 }).catch(() => false))) {
       console.warn(`[SEARCH] Search input not visible on ${page.url()}`);
       return false;
     }
@@ -822,10 +807,19 @@ class BotService {
   /* 5 Trusted Routes (direct / unknown નહીં): search, channel, browse, other, external */
   async _routeSearch(page, { videoId, title, channelName, handle }, fp) {
     const variants = buildQueryVariants(title, channelName, handle);
+    let hiddenSearchCount = 0;
+
     for (const v of variants) {
       console.log(`[NAV] Trying route=search:${v.route} query="${v.q}"`);
       const ok = await this._typeQuery(page, v.q, fp);
-      if (!ok) continue;
+      if (!ok) {
+        hiddenSearchCount++;
+        if (await this._clickTargetVideo(page, videoId, fp, 2)) {
+          return `search:${v.route}`;
+        }
+        if (hiddenSearchCount >= 2) break;
+        continue;
+      }
 
       if (await this._clickTargetVideo(page, videoId, fp)) {
         return `search:${v.route}`;
@@ -921,7 +915,7 @@ class BotService {
     return null;
   }
 
-  async _routeExternal(page, { videoId, title, channelName }, fp) {
+ async _routeExternal(page, { videoId, title, channelName }, fp) {
     const queryBase = String(title || channelName || '')
       .replace(/[^\p{L}\p{N}\s]/gu, ' ')
       .replace(/\s+/g, ' ')
@@ -935,6 +929,10 @@ class BotService {
     await sleep(1200 + Math.random() * 900);
     await this._dismissBanners(page);
 
+    if (/google\.com\/sorry/i.test(page.url())) {
+      return null;
+    }
+
     const box = page.locator('textarea[name="q"], input[name="q"]').first();
     if (!(await box.isVisible({ timeout: 4000 }).catch(() => false))) return null;
 
@@ -943,6 +941,10 @@ class BotService {
     await page.keyboard.press('Enter');
     await page.waitForSelector('a h3, div#search a', { timeout: 12000 }).catch(() => {});
     await sleep(900 + Math.random() * 800);
+
+    if (/google\.com\/sorry/i.test(page.url())) {
+      return null;
+    }
 
     const links = page.locator('a[href*="youtube.com/watch"]');
     const n = await links.count().catch(() => 0);
@@ -1220,6 +1222,24 @@ class BotService {
     return { seconds: Math.round(maxPlayed), adShown: anyAdShown, adSeconds: totalAdSecs, watchtimePings: pings };
   }
 
+  async _leaseProtonWithRetry(profileName, tag, maxAttempts = 3) {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const lease = await proton.lease(profileName, tag);
+        if (lease && lease.ip && String(lease.ip).toLowerCase() !== 'no-ip') {
+          return lease;
+        }
+        if (lease && lease.slotIdx >= 0) proton.release(lease.slotIdx);
+        lastErr = new Error('no-ip on leased slot');
+      } catch (err) {
+        lastErr = err;
+      }
+      await sleep(600 * attempt);
+    }
+    throw lastErr || new Error('proton lease failed');
+  }
+
   async _performView(videoUrl, { profileName, videoId, title, channelName, handle }) {
     const result = {
       botName: profileName,
@@ -1240,7 +1260,7 @@ class BotService {
 
     try {
       if (useProton) {
-        lease = await proton.lease(profileName, videoId);
+        lease = await this._leaseProtonWithRetry(profileName, videoId, 3);
         process.env.YT_PROXY_IFACE = lease.iface;
       } else {
         lease = { iface: 'wifi', country: 'IN', ip: 'local-wifi', slotIdx: -1, socks: null };
@@ -1282,7 +1302,7 @@ class BotService {
       result.route = route;
 
       await this._dismissBanners(state.page);
-      await this._recoverFromError(state, 3);
+      await this._recoverFromError(state, 2);
       await simulateHumanBehavior(state.page, fp);
       await sleep(1100 + Math.random() * 1500);
 
