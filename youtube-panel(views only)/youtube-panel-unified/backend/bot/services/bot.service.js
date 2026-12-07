@@ -36,6 +36,7 @@ const ROUTE_WEIGHTS = {
 };
 
 const recentRoutesBySeed = new Map();
+const burnedServerUntil = new Map();
 
 function seededRng(seedStr) {
   let h = crypto.createHash('sha256').update(String(seedStr)).digest();
@@ -326,6 +327,47 @@ async function watchAd(page, policy, label) {
   return { sawAd, secs };
 }
 
+function burnProtonServer(server, durationMs = 6 * 3600 * 1000) {
+  if (!server) return;
+  burnedServerUntil.set(String(server), Date.now() + durationMs);
+}
+
+function isProtonServerBurned(server) {
+  if (!server) return false;
+  const until = burnedServerUntil.get(String(server)) || 0;
+  if (until <= Date.now()) {
+    burnedServerUntil.delete(String(server));
+    return false;
+  }
+  return true;
+}
+
+function buildImpressionQueries(meta = {}) {
+  const clean = (s) =>
+    String(s || '')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const titleWords = clean(meta.title)
+    .split(' ')
+    .filter((w) => w.length > 1);
+  const ch = clean(meta.channelName || meta.channel);
+  const h = meta.handle ? (meta.handle.startsWith('@') ? meta.handle : `@${meta.handle}`) : '';
+  const queries = [];
+
+  if (titleWords.length >= 3) {
+    const start = Math.floor(Math.random() * Math.max(1, titleWords.length - 2));
+    queries.push(titleWords.slice(start, start + 3).join(' '));
+  }
+  if (titleWords.length >= 2) {
+    queries.push(titleWords.slice(0, 2).join(' '));
+  }
+  if (ch) queries.push(ch);
+  if (h) queries.push(h);
+
+  return [...new Set(queries.filter(Boolean))].slice(0, 2);
+}
+
 function buildQueryVariants(title, channelName, handle) {
   const clean = (s) =>
     String(s || '')
@@ -508,38 +550,95 @@ class BotService {
     }
   }
 
+  async _hasYoutubeReferrer(page) {
+    try {
+      if (!page || page.isClosed()) return false;
+      const ref = await page.evaluate(() => document.referrer || '');
+      return Boolean(ref && /youtube\.com/i.test(ref));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async _classifyBotError(page) {
+    if (!page || page.isClosed()) return 'page_closed';
+    try {
+      const info = await page.evaluate(() => {
+        const ytpError = !!document.querySelector('.ytp-error-content-wrap-reason, .ytp-error');
+        const bodyText = document.body ? document.body.innerText.slice(0, 1600) : '';
+        return { ytpError, bodyText };
+      });
+      if (/confirm you.re not a robot|unusual traffic|sign in to confirm/i.test(info.bodyText)) {
+        return 'botcheck';
+      }
+      if (info.ytpError || /something went wrong|please refresh or try again|An error occurred|Try again later|playback error|Error code/i.test(info.bodyText)) {
+        return 'player_error';
+      }
+      if (/Connect to the Internet|You.re offline/i.test(info.bodyText)) {
+        return 'offline';
+      }
+      return null;
+    } catch (_) {
+      return 'page_glitch';
+    }
+  }
+
   async _recoverFromError(state, maxTries = 2) {
-    const { context, videoId, fp, label } = state;
-    const tries = Math.min(2, Math.max(1, maxTries));
-    const directWatchUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : 'https://www.youtube.com/';
+    const { context, videoId, fp, meta, label } = state;
+    const tries = Math.min(3, Math.max(1, maxTries));
 
     for (let attempt = 1; attempt <= tries; attempt++) {
-      const errKind = await this._detectPageError(state.page);
+      const errKind = await this._classifyBotError(state.page);
       if (!errKind) return true;
 
-      console.log(`[RECOVER] [${label}] try=${attempt}/${tries} err=${errKind} action=direct_watch`);
+      if (errKind === 'botcheck') {
+        console.warn(`[RECOVER] [${label}] botcheck detected -> skip in-place reload, rotate IP/server`);
+        state._lastErrorKind = 'botcheck';
+        return false;
+      }
+
+      console.log(`[RECOVER] [${label}] try=${attempt}/${tries} err=${errKind} action=back_or_research`);
 
       try {
         if (!state.page || state.page.isClosed()) {
           state.page = await context.newPage();
           await context.setExtraHTTPHeaders(clientHintHeaders(fp)).catch(() => {});
         }
+
         if (attempt === 1 && state.page.url().includes('watch?v=')) {
-          await state.page.reload({ waitUntil: 'domcontentloaded', timeout: navTimeout() }).catch(() => {});
-        } else {
-          await state.page.goto(directWatchUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout() }).catch(() => {});
+          await state.page.goBack({ waitUntil: 'domcontentloaded', timeout: navTimeout() }).catch(() => {});
+          await sleep(1200 + Math.random() * 900);
+          await this._dismissBanners(state.page);
+          if (videoId && (await this._clickTargetVideo(state.page, videoId, fp, 6))) {
+            await sleep(1500);
+            if (!(await this._classifyBotError(state.page))) return true;
+          }
         }
-        await sleep(1800 + Math.random() * 1200);
-        await this._dismissBanners(state.page);
-        await state.page.locator('#movie_player, video').first().click({ force: true }).catch(() => {});
-        await sleep(1600);
-        if (!(await this._detectPageError(state.page))) return true;
+
+        const oldPage = state.page;
+        const freshPage = await context.newPage();
+        await context.setExtraHTTPHeaders(clientHintHeaders(fp)).catch(() => {});
+        state.page = freshPage;
+        await oldPage.close().catch(() => {});
+
+        await freshPage.goto('https://www.youtube.com/', { waitUntil: 'domcontentloaded', timeout: navTimeout() }).catch(() => {});
+        await sleep(1400 + Math.random() * 1100);
+        await this._dismissBanners(freshPage);
+
+        const navMeta = meta || { videoId, title: '', channelName: '', handle: '' };
+        const route = await this._navigateTrusted(freshPage, navMeta, videoId, fp);
+        if (route) {
+          await sleep(1400);
+          if (!(await this._classifyBotError(freshPage))) return true;
+        }
       } catch (_) {}
 
       await sleep(900 + Math.random() * 800);
     }
 
-    return !(await this._detectPageError(state.page));
+    const finalErr = await this._classifyBotError(state.page);
+    if (finalErr === 'botcheck') state._lastErrorKind = 'botcheck';
+    return !finalErr;
   }
 
   async _skipAdsIfPresent(page, botName = '') {
@@ -764,6 +863,11 @@ class BotService {
     for (let s = 0; s < maxScrolls; s++) {
       const loc = page.locator(`a[href*="v=${videoId}"]`).first();
       if (await loc.isVisible({ timeout: 1200 }).catch(() => false)) {
+        const box = await loc.boundingBox().catch(() => null);
+        if (box) {
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 7 }).catch(() => {});
+          await sleep(450 + Math.random() * 850);
+        }
         await humanClick(page, loc, fp);
         await page.waitForSelector('video, #movie_player', { timeout: actionTimeout() }).catch(() => {});
         return true;
@@ -1098,7 +1202,7 @@ class BotService {
     const fp = state.fp || {};
     const beh = fp.behaviour || {};
     const targetVolume = fp.volumeLevel || Number((0.25 + Math.random() * 0.75).toFixed(2));
-    let targetSec = effectiveOpts.targetSec || beh.watchSeconds || 90;
+    let targetSec = effectiveOpts.targetSec || beh.watchSeconds || 110;
 
     const getPlayerCtx = () => state.page.frames().find((f) => f.url().includes('youtube.com/embed/')) || state.page;
 
@@ -1140,7 +1244,7 @@ class BotService {
     }
 
     let maxPlayed = 0;
-    const wall = Date.now() + (targetSec + 55) * 1000;
+    const wall = Date.now() + (targetSec + 60) * 1000;
     let step = 0;
     const pauseAt = 8 + Math.floor(Math.random() * 14);
     const seekAt = 10 + Math.floor(Math.random() * 12);
@@ -1157,9 +1261,13 @@ class BotService {
       }
 
       if (step % 4 === 0) {
-        const errKind = await this._detectPageError(state.page);
+        const errKind = await this._classifyBotError(state.page);
         if (errKind) {
-          const recovered = await this._recoverFromError(state, 4);
+          if (errKind === 'botcheck') {
+            state._lastErrorKind = 'botcheck';
+            throw new Error('botcheck during playback');
+          }
+          const recovered = await this._recoverFromError(state, 2);
           if (!recovered) throw new Error(`unrecovered page error: ${errKind}`);
           await sleep(1800);
           continue;
@@ -1212,6 +1320,14 @@ class BotService {
       await sleep(1250 + Math.random() * 750);
     }
 
+    if (!state.page.isClosed() && Math.random() < 0.22) {
+      await state.page.keyboard.press('Home').catch(() => {});
+      await sleep(1100);
+      const extraSecs = 15 + Math.floor(Math.random() * 20);
+      await sleep(extraSecs * 1000);
+      maxPlayed += extraSecs;
+    }
+
     const pings = state.stats?.watchtime ?? 0;
     console.log(`[${botName}] watched ${maxPlayed.toFixed(1)}s | pings=${pings} | adShown=${anyAdShown} (${totalAdSecs}s)`);
 
@@ -1222,11 +1338,17 @@ class BotService {
     return { seconds: Math.round(maxPlayed), adShown: anyAdShown, adSeconds: totalAdSecs, watchtimePings: pings };
   }
 
-  async _leaseProtonWithRetry(profileName, tag, maxAttempts = 3) {
+  async _leaseProtonWithRetry(profileName, tag, maxAttempts = 4) {
     let lastErr = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         const lease = await proton.lease(profileName, tag);
+        if (lease && isProtonServerBurned(lease.server)) {
+          if (lease.slotIdx >= 0) proton.release(lease.slotIdx);
+          lastErr = new Error(`burned server ${lease.server}`);
+          await sleep(400 * attempt);
+          continue;
+        }
         if (lease && lease.ip && String(lease.ip).toLowerCase() !== 'no-ip') {
           return lease;
         }
@@ -1241,134 +1363,179 @@ class BotService {
   }
 
   async _performView(videoUrl, { profileName, videoId, title, channelName, handle }) {
-    const result = {
+    const maxAttempts = Math.max(1, parseInt(process.env.VIEW_MAX_ATTEMPTS || '3', 10) || 3);
+    const useProton = process.env.USE_PROTON_VPN !== 'false';
+    const meta = { videoId, title, channelName, handle };
+
+    const finalResult = {
       botName: profileName,
       success: false,
       watchedSeconds: 0,
       adShown: false,
       adSeconds: 0,
+      attempts: 0,
       error: null,
       route: null,
       country: null,
     };
 
-    const useProton = process.env.USE_PROTON_VPN !== 'false';
-    let lease = null;
-    let context = null;
-    let stopTicker = null;
-    const stopRef = { stopped: false };
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      finalResult.attempts = attempt;
+      let lease = null;
+      let context = null;
+      let stopTicker = null;
+      const stopRef = { stopped: false };
+      let attemptSuccess = false;
+      let attemptRoute = null;
+      let attemptCountry = null;
+      let attemptIp = '';
 
-    try {
-      if (useProton) {
-        lease = await this._leaseProtonWithRetry(profileName, videoId, 3);
-        process.env.YT_PROXY_IFACE = lease.iface;
-      } else {
-        lease = { iface: 'wifi', country: 'IN', ip: 'local-wifi', slotIdx: -1, socks: null };
-      }
-      result.country = lease.country || null;
-
-      const launched = await this._launchWithProfile(profileName, {
-        headless: process.env.HEADLESS === 'true',
-        country: lease.country,
-        proxyServer: lease.socks || null,
-      });
-      context = launched.context;
-      const { fingerprint: fp, userDataDir } = launched;
-      stopTicker = startCookieTicker(profileName, context, stopRef);
-
-      const stats = { watchtime: 0 };
-      context.on('response', (res) => {
-        try {
-          if (res.url().includes('/api/stats/watchtime') && res.status() < 400) {
-            stats.watchtime++;
-          }
-        } catch (_) {}
-      });
-
-      const meta = { videoId, title, channelName, handle };
-      const state = { page: launched.page, context, fp, meta, videoId, label: profileName, stats };
-
-      const warmMarker = path.join(userDataDir, '.warmed_ok.json');
-      if (!fs.existsSync(warmMarker)) {
-        await this._warmupProfile(state.page, fp, profileName);
-        try {
-          fs.writeFileSync(warmMarker, JSON.stringify({ at: Date.now() }));
-        } catch (_) {}
-        await persistProfile(profileName, context, { warmed: true, warmedAt: new Date() });
-      }
-
-      const route = await this._navigateTrusted(state.page, meta, videoId, fp);
-      if (!route) throw new Error('not reachable via trusted route');
-      result.route = route;
-
-      await this._dismissBanners(state.page);
-      await this._recoverFromError(state, 2);
-      await simulateHumanBehavior(state.page, fp);
-      await sleep(1100 + Math.random() * 1500);
-
-      const dur = await state.page
-        .evaluate(() => {
-          const v = document.querySelector('video');
-          return v && isFinite(v.duration) ? v.duration : 0;
-        })
-        .catch(() => 0);
-
-      const min = parseInt(process.env.VIEW_WATCH_TIME_MIN || '75', 10) || 75;
-      const maxS = parseInt(process.env.VIEW_WATCH_TIME_MAX || '200', 10) || 200;
-      const bias = fp.behaviour?.watchSeconds
-        ? Math.min(maxS, Math.max(min, fp.behaviour.watchSeconds))
-        : min + Math.floor(Math.random() * (maxS - min + 1));
-
-      let target = bias + Math.floor(Math.random() * 25) - 10;
-      if (dur > 20 && dur < 90) {
-        target = Math.max(35, Math.floor(dur * (0.6 + Math.random() * 0.3)));
-      } else {
-        target = Math.min(Math.max(target, min), maxS);
-      }
-
-      const watched = await this._watchVideo(state, {
-        viewOnly: true,
-        watchHours: false,
-        targetSec: target,
-      });
-      result.watchedSeconds = watched.seconds;
-      result.adShown = watched.adShown;
-      result.adSeconds = watched.adSeconds;
-
-      if (Math.random() < 0.72) {
-        const next = state.page.locator('a[href*="/watch?v="]').nth(1 + Math.floor(Math.random() * 6));
-        if (await next.isVisible({ timeout: 1500 }).catch(() => false)) {
-          await humanClick(state.page, next, fp).catch(() => {});
-          await sleep(10000 + Math.random() * 18000);
+      try {
+        if (useProton) {
+          lease = await this._leaseProtonWithRetry(profileName, videoId, 4);
+          process.env.YT_PROXY_IFACE = lease.iface;
+        } else {
+          lease = { iface: 'wifi', country: 'IN', ip: 'local-wifi', slotIdx: -1, socks: null };
         }
+        attemptCountry = lease.country || null;
+        attemptIp = lease.ip || '';
+        finalResult.country = attemptCountry;
+
+        const launched = await this._launchWithProfile(profileName, {
+          headless: process.env.HEADLESS === 'true',
+          country: lease.country,
+          proxyServer: lease.socks || null,
+        });
+        context = launched.context;
+        const { fingerprint: fp, userDataDir } = launched;
+        stopTicker = startCookieTicker(profileName, context, stopRef);
+
+        const stats = { watchtime: 0 };
+        context.on('response', (res) => {
+          try {
+            if (res.url().includes('/api/stats/watchtime') && res.status() < 400) {
+              stats.watchtime++;
+            }
+          } catch (_) {}
+        });
+
+        const state = {
+          page: launched.page,
+          context,
+          fp,
+          meta,
+          videoId,
+          label: profileName,
+          stats,
+          _lastErrorKind: null,
+        };
+
+        const warmMarker = path.join(userDataDir, '.warmed_ok.json');
+        if (!fs.existsSync(warmMarker)) {
+          await this._warmupProfile(state.page, fp, profileName);
+          try {
+            fs.writeFileSync(warmMarker, JSON.stringify({ at: Date.now() }));
+          } catch (_) {}
+          await persistProfile(profileName, context, { warmed: true, warmedAt: new Date() });
+        }
+
+        const route = await this._navigateTrusted(state.page, meta, videoId, fp);
+        if (!route) throw new Error('not reachable via trusted route');
+        attemptRoute = route;
+        finalResult.route = route;
+
+        await this._dismissBanners(state.page);
+        const preErr = await this._classifyBotError(state.page);
+        if (preErr === 'botcheck') {
+          if (lease?.server) burnProtonServer(lease.server);
+          throw new Error('botcheck on exit');
+        }
+        if (preErr) {
+          const okRec = await this._recoverFromError(state, 2);
+          if (!okRec) {
+            if (state._lastErrorKind === 'botcheck' && lease?.server) burnProtonServer(lease.server);
+            throw new Error(`unrecovered ${preErr}`);
+          }
+        }
+
+        await simulateHumanBehavior(state.page, fp);
+        await sleep(1100 + Math.random() * 1500);
+
+        const dur = await state.page
+          .evaluate(() => {
+            const v = document.querySelector('video');
+            return v && isFinite(v.duration) ? v.duration : 0;
+          })
+          .catch(() => 0);
+
+        const min = parseInt(process.env.VIEW_WATCH_TIME_MIN || '110', 10) || 110;
+        const maxS = parseInt(process.env.VIEW_WATCH_TIME_MAX || '300', 10) || 300;
+        const bias = fp.behaviour?.watchSeconds
+          ? Math.min(maxS, Math.max(min, fp.behaviour.watchSeconds))
+          : min + Math.floor(Math.random() * (maxS - min + 1));
+
+        let target = bias + Math.floor(Math.random() * 25) - 10;
+        if (dur > 20 && dur < 90) {
+          target = Math.max(35, Math.floor(dur * (0.6 + Math.random() * 0.3)));
+        } else {
+          target = Math.min(Math.max(target, min), maxS);
+        }
+
+        const watched = await this._watchVideo(state, {
+          viewOnly: true,
+          watchHours: false,
+          targetSec: target,
+        });
+        finalResult.watchedSeconds = watched.seconds;
+        finalResult.adShown = watched.adShown;
+        finalResult.adSeconds = watched.adSeconds;
+
+        if (Math.random() < 0.72) {
+          const next = state.page.locator('a[href*="/watch?v="]').nth(1 + Math.floor(Math.random() * 6));
+          if (await next.isVisible({ timeout: 1500 }).catch(() => false)) {
+            await humanClick(state.page, next, fp).catch(() => {});
+            await sleep(10000 + Math.random() * 18000);
+          }
+        }
+
+        markViewProfileWatched(profileName, videoId);
+        attemptSuccess = true;
+        finalResult.success = true;
+        finalResult.error = null;
+      } catch (err) {
+        const msg = err.message || String(err);
+        finalResult.error = msg;
+        console.error(`[VIEW ${attempt}/${maxAttempts}] ${profileName} fail: ${msg}`);
+        if (/botcheck/i.test(msg) && lease?.server) {
+          burnProtonServer(lease.server);
+        }
+      } finally {
+        if (stopTicker) stopTicker();
+        if (context) {
+          await persistProfile(
+            profileName,
+            context,
+            {
+              lastVideoId: videoId || '',
+              lastWatchedAt: new Date(),
+              lastRoute: attemptRoute || finalResult.route || '',
+              lastCountry: attemptCountry || '',
+              lastIp: attemptIp || '',
+            },
+            attemptSuccess
+          );
+          await context.close().catch(() => {});
+        }
+        if (lease && lease.slotIdx >= 0) proton.release(lease.slotIdx);
       }
 
-      markViewProfileWatched(profileName, videoId);
-      result.success = true;
-    } catch (err) {
-      result.error = err.message || String(err);
-      console.error(`[VIEW] ${profileName} fail: ${result.error}`);
-    } finally {
-      if (stopTicker) stopTicker();
-      if (context) {
-        await persistProfile(
-          profileName,
-          context,
-          {
-            lastVideoId: videoId || '',
-            lastWatchedAt: new Date(),
-            lastRoute: result.route || '',
-            lastCountry: lease ? lease.country : '',
-            lastIp: lease ? lease.ip : '',
-          },
-          result.success
-        );
-        await context.close().catch(() => {});
+      if (attemptSuccess) return finalResult;
+      if (attempt < maxAttempts) {
+        await sleep(2000 + Math.random() * 2000);
       }
-      if (lease && lease.slotIdx >= 0) proton.release(lease.slotIdx);
     }
 
-    return result;
+    return finalResult;
   }
 
   async _fetchYoutubeTitle(videoUrl, videoId) {
@@ -1409,12 +1576,86 @@ class BotService {
     }
   }
 
+  async _impressionPass(page, meta, videoId, fp) {
+    const queries = buildImpressionQueries(meta);
+    for (const q of queries) {
+      const typed = await this._typeQuery(page, q, fp).catch(() => false);
+      if (!typed) continue;
+
+      for (let s = 0; s < 8; s++) {
+        const card = page.locator(`a[href*="v=${videoId}"]`).first();
+        if (await card.isVisible({ timeout: 900 }).catch(() => false)) {
+          const box = await card.boundingBox().catch(() => null);
+          if (box) {
+            await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 8 }).catch(() => {});
+            await sleep(700 + Math.random() * 1400);
+            await page.mouse.move(box.x + 25, box.y + 20, { steps: 4 }).catch(() => {});
+            await sleep(400 + Math.random() * 700);
+          }
+          await humanScroll(page, 180 + Math.random() * 260);
+          await sleep(700 + Math.random() * 1000);
+          return true;
+        }
+        await humanScroll(page, 340 + Math.random() * 380);
+        await sleep(700 + Math.random() * 800);
+      }
+    }
+    return false;
+  }
+
+  async processImpressions(videoUrl, count) {
+    const videoId = extractYoutubeVideoId(videoUrl);
+    if (!videoId) throw new Error('bad videoUrl');
+    const n = Math.max(1, parseInt(count, 10) || 1);
+    const meta = await this._fetchYoutubeTitle(videoUrl, videoId);
+    const profiles = await pickGuestViewProfiles(n, null);
+    const concurrency = getBotConcurrency(profiles.length);
+    const useProton = process.env.USE_PROTON_VPN !== 'false';
+
+    let ok = 0;
+    await runWithConcurrency(profiles, concurrency, async (profileName) => {
+      let lease = null;
+      let context = null;
+      try {
+        if (useProton) {
+          lease = await this._leaseProtonWithRetry(profileName, `impr:${videoId}`, 3);
+        } else {
+          lease = { iface: 'wifi', country: 'IN', ip: 'local-wifi', slotIdx: -1, socks: null };
+        }
+        const launched = await this._launchWithProfile(profileName, {
+          headless: process.env.HEADLESS === 'true',
+          country: lease.country,
+          proxyServer: lease.socks || null,
+        });
+        context = launched.context;
+        await launched.page.goto('https://www.youtube.com/', { waitUntil: 'domcontentloaded', timeout: navTimeout() }).catch(() => {});
+        await sleep(1200 + Math.random() * 1000);
+        await this._dismissBanners(launched.page);
+        if (await this._impressionPass(launched.page, meta, videoId, launched.fp)) ok++;
+        await persistProfile(profileName, context, { lastImpressionAt: new Date() });
+      } catch (_) {
+      } finally {
+        if (context) await context.close().catch(() => {});
+        if (lease && lease.slotIdx >= 0) proton.release(lease.slotIdx);
+        await sleep(900 + Math.random() * 2000);
+      }
+    });
+
+    console.log(`[IMPR] done=${profiles.length} ok=${ok}`);
+    return ok;
+  }
+
   async processViews(videoUrl, opts = {}) {
     const count = Math.max(1, parseInt(opts.botCount, 10) || 1);
     const videoId = extractYoutubeVideoId(videoUrl);
     if (!videoId) throw new Error('bad videoUrl');
 
     const meta = await this._fetchYoutubeTitle(videoUrl, videoId);
+    const perClick = Math.max(0, parseInt(process.env.IMPRESSIONS_PER_CLICK || '8', 10) || 0);
+    if (perClick > 0 && opts.skipImpressions !== true) {
+      this.processImpressions(videoUrl, count * perClick).catch(() => {});
+    }
+
     const profiles = await pickGuestViewProfiles(count, videoId);
     const concurrency = getBotConcurrency(profiles.length);
     const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
