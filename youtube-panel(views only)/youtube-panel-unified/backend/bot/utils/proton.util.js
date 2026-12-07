@@ -28,6 +28,8 @@ const ipCooldown = new Map();
 let initialized = false;
 let cleanupHooked = false;
 
+const USE_SUDO_WG = String(process.env.USE_SUDO_WG || '').toLowerCase() === 'true';
+
 function runCmd(cmd, args, timeout = 30000) {
   return execFileSync(cmd, args, {
     encoding: 'utf8',
@@ -36,13 +38,36 @@ function runCmd(cmd, args, timeout = 30000) {
   });
 }
 
-function getInterfaceIp(iface) {
-  try {
-    const out = runCmd('curl', ['-s', '--max-time', '8', '--interface', iface, 'https://api.ipify.org'], 12000).trim();
-    return /^\d{1,3}(\.\d{1,3}){3}$/.test(out) ? out : null;
-  } catch (_) {
-    return null;
+function wgCmd(args, timeout = 30000) {
+  if (USE_SUDO_WG) {
+    return runCmd('sudo', ['-n', 'wg-quick', ...args], timeout);
   }
+  return runCmd('wg-quick', args, timeout);
+}
+
+function isPublicIp(ip) {
+  if (!ip || !/^\d{1,3}(\.\d{1,3}){3}$/.test(String(ip).trim())) return false;
+  const parts = String(ip).trim().split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => isNaN(n) || n < 0 || n > 255)) return false;
+  if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return false;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return false;
+  if (parts[0] === 192 && parts[1] === 168) return false;
+  if (parts[0] === 169 && parts[1] === 254) return false;
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return false;
+  return true;
+}
+
+function getInterfaceIp(iface) {
+  for (let i = 0; i < 3; i++) {
+    try {
+      const out = runCmd('curl', ['-s', '--max-time', '8', '--interface', iface, 'https://api.ipify.org'], 12000).trim();
+      if (isPublicIp(out)) return out;
+    } catch (_) {}
+    try {
+      execFileSync('sleep', ['1.5'], { stdio: 'ignore', timeout: 4000 });
+    } catch (_) {}
+  }
+  return null;
 }
 
 function isInterfaceHealthy(iface) {
@@ -112,10 +137,10 @@ async function bringUpSlot(slot, cfg) {
   fs.copyFileSync(cfg.file, slotConfPath);
 
   try {
-    runCmd('wg-quick', ['down', slot.iface], 20000);
+    wgCmd(['down', slot.iface], 20000);
   } catch (_) {}
 
-  runCmd('wg-quick', ['up', slotConfPath], 30000);
+  wgCmd(['up', slotConfPath], 30000);
 
   stopGost(slot);
   slot.gostProc = spawn(
@@ -132,8 +157,11 @@ async function bringUpSlot(slot, cfg) {
 
   const ip = getInterfaceIp(slot.iface);
   const now = Date.now();
-  if (!ip || (ipCooldown.get(ip) || 0) > now || !isInterfaceHealthy(slot.iface)) {
-    throw new Error(`unhealthy exit on ${slot.iface} (${ip || 'no-ip'})`);
+  if (!ip) {
+    throw new Error(`private ip none on ${slot.iface}`);
+  }
+  if ((ipCooldown.get(ip) || 0) > now || !isInterfaceHealthy(slot.iface)) {
+    throw new Error(`unhealthy exit on ${slot.iface} (${ip})`);
   }
 
   slot.server = cfg.server;
@@ -145,7 +173,7 @@ async function bringUpSlot(slot, cfg) {
 function bringDownSlot(slot) {
   stopGost(slot);
   try {
-    runCmd('wg-quick', ['down', slot.iface], 20000);
+    wgCmd(['down', slot.iface], 20000);
   } catch (_) {}
 
   const slotConfPath = path.join(WG_DIR, `${slot.iface}.conf`);
@@ -230,6 +258,9 @@ async function lease(botName = 'bot', videoId = '') {
         socks: slot.socks,
       };
     } catch (err) {
+      if (/private ip/i.test(err.message) && cfg?.server) {
+        serverCooldown.set(cfg.server, Date.now() + 12 * 3600 * 1000);
+      }
       console.warn(`[PROTON] slot=${slot.slotIdx} failed for ${cfg.server}: ${err.message}`);
       bringDownSlot(slot);
       await sleep(700);

@@ -800,6 +800,8 @@ class BotService {
   async _typeQuery(page, q, fp) {
     const openBtns = [
       'button#search-icon-legacy',
+      'button#search-icon',
+      'ytm-topbar-menu-button-renderer button',
       'yt-searchbox button[aria-label="Search"]',
       'button[aria-label="Search YouTube"]',
       'button[aria-label="Search"]',
@@ -808,29 +810,45 @@ class BotService {
     ];
 
     const inputSelectors = [
-      'yt-searchbox input[name="search_query"]',
       'input#search',
+      'yt-searchbox input[name="search_query"]',
+      'input.search-input',
       'input[name="search_query"]',
       'input[type="search"]',
       'form[action="/results"] input',
     ];
 
     let input = page.locator(inputSelectors.join(', ')).first();
-    if (!(await input.isVisible({ timeout: 1500 }).catch(() => false))) {
+    if (!(await input.isVisible({ timeout: 1200 }).catch(() => false))) {
       for (const btnSel of openBtns) {
         const btn = page.locator(btnSel).first();
-        if (await btn.isVisible({ timeout: 700 }).catch(() => false)) {
+        if (await btn.isVisible({ timeout: 900 }).catch(() => false)) {
           await btn.click({ timeout: 2000 }).catch(() => {});
-          await sleep(450);
+          await sleep(500);
           input = page.locator(inputSelectors.join(', ')).first();
           if (await input.isVisible({ timeout: 1200 }).catch(() => false)) break;
         }
       }
     }
 
-    if (!(await input.isVisible({ timeout: 1500 }).catch(() => false))) {
-      console.warn(`[SEARCH] Search input not visible on ${page.url()}`);
-      return false;
+    if (!(await input.isVisible({ timeout: 1200 }).catch(() => false))) {
+      console.warn(`[SEARCH] Search input not visible on ${page.url()} -> search fallback`);
+      const baseOrigin = /m\.youtube\.com/i.test(page.url())
+        ? 'https://m.youtube.com'
+        : 'https://www.youtube.com';
+      await page
+        .goto(`${baseOrigin}/results?search_query=${encodeURIComponent(q)}`, {
+          waitUntil: 'domcontentloaded',
+          timeout: navTimeout(),
+        })
+        .catch(() => {});
+      await sleep(1400);
+      await this._dismissBanners(page);
+      return await page
+        .locator('a[href*="/watch?v="]')
+        .first()
+        .isVisible({ timeout: 4000 })
+        .catch(() => false);
     }
 
     await humanClick(page, input, fp);
@@ -1577,33 +1595,37 @@ class BotService {
   }
 
   async _impressionPass(page, meta, videoId, fp) {
+    const deadline = Date.now() + 28000;
     const queries = buildImpressionQueries(meta);
+
     for (const q of queries) {
+      if (Date.now() > deadline) break;
       const typed = await this._typeQuery(page, q, fp).catch(() => false);
       if (!typed) continue;
 
-      for (let s = 0; s < 8; s++) {
+      for (let s = 0; s < 6; s++) {
+        if (Date.now() > deadline) return false;
         const card = page.locator(`a[href*="v=${videoId}"]`).first();
         if (await card.isVisible({ timeout: 900 }).catch(() => false)) {
           const box = await card.boundingBox().catch(() => null);
           if (box) {
             await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 8 }).catch(() => {});
-            await sleep(700 + Math.random() * 1400);
+            await sleep(700 + Math.random() * 1300);
             await page.mouse.move(box.x + 25, box.y + 20, { steps: 4 }).catch(() => {});
-            await sleep(400 + Math.random() * 700);
+            await sleep(400 + Math.random() * 600);
           }
-          await humanScroll(page, 180 + Math.random() * 260);
-          await sleep(700 + Math.random() * 1000);
+          await humanScroll(page, 180 + Math.random() * 240);
+          await sleep(650 + Math.random() * 800);
           return true;
         }
-        await humanScroll(page, 340 + Math.random() * 380);
-        await sleep(700 + Math.random() * 800);
+        await humanScroll(page, 320 + Math.random() * 380);
+        await sleep(650 + Math.random() * 700);
       }
     }
     return false;
   }
 
-  async processImpressions(videoUrl, count) {
+ async processImpressions(videoUrl, count) {
     const videoId = extractYoutubeVideoId(videoUrl);
     if (!videoId) throw new Error('bad videoUrl');
     const n = Math.max(1, parseInt(count, 10) || 1);
@@ -1618,7 +1640,7 @@ class BotService {
       let context = null;
       try {
         if (useProton) {
-          lease = await this._leaseProtonWithRetry(profileName, `impr:${videoId}`, 3);
+          lease = await this._leaseProtonWithRetry(profileName, `impr:${videoId}`, 2);
         } else {
           lease = { iface: 'wifi', country: 'IN', ip: 'local-wifi', slotIdx: -1, socks: null };
         }
@@ -1629,15 +1651,18 @@ class BotService {
         });
         context = launched.context;
         await launched.page.goto('https://www.youtube.com/', { waitUntil: 'domcontentloaded', timeout: navTimeout() }).catch(() => {});
-        await sleep(1200 + Math.random() * 1000);
+        await sleep(1100 + Math.random() * 900);
         await this._dismissBanners(launched.page);
         if (await this._impressionPass(launched.page, meta, videoId, launched.fp)) ok++;
         await persistProfile(profileName, context, { lastImpressionAt: new Date() });
-      } catch (_) {
+      } catch (err) {
+        if (/private ip/i.test(err?.message || '') && lease?.server) {
+          burnProtonServer(lease.server, 12 * 3600 * 1000);
+        }
       } finally {
         if (context) await context.close().catch(() => {});
         if (lease && lease.slotIdx >= 0) proton.release(lease.slotIdx);
-        await sleep(900 + Math.random() * 2000);
+        await sleep(800 + Math.random() * 1800);
       }
     });
 
