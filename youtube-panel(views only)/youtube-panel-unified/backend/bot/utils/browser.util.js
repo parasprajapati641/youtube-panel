@@ -98,6 +98,8 @@ function vmwareArgs(customViewport = null) {
     '--disable-setuid-sandbox',
     '--disable-dev-shm-usage',
     '--disable-blink-features=AutomationControlled',
+    '--disable-features=ImprovedCookieControls,LifecycleController',
+    '--disable-web-security',
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     '--disk-cache-size=1048576',
     '--media-cache-size=1048576',
@@ -185,7 +187,9 @@ async function launchStealthProfile(profileName, options = {}) {
 
     const profilesBaseDir = path.join(__dirname, '..', '..', 'profiles');
     const userDataDir = path.join(profilesBaseDir, profileName);
-    if (!fs.existsSync(userDataDir)) fs.mkdirSync(userDataDir, { recursive: true });
+    if (!fs.existsSync(userDataDir)) {
+      fs.mkdirSync(userDataDir, { recursive: true });
+    }
 
     const vmConfig = vmwareArgs(fp.viewport);
     const engineType = playwright[fp.engine] || playwright.chromium;
@@ -218,7 +222,7 @@ async function launchStealthProfile(profileName, options = {}) {
         page,
         fp,
         proxyObj,
-        simulateHuman: () => fpUtil.simulateHumanBehavior(page, profileName),
+        simulateHuman: () => fpUtil.simulateHumanBehavior(page, fp),
         markProxyDead: () => {
           if (proxyObj) proxyPool.markDead(proxyObj.server);
         },

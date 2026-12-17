@@ -5,13 +5,28 @@ const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const IS_WIN = process.platform === 'win32';
 
 const WG_DIR = (() => {
   const raw = (process.env.PROTON_CONFIG_DIR || process.env.WG_CONFIGS_DIR || 'wg-configs').trim();
   return path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), raw);
 })();
 
-const MAX_SLOTS = Math.max(1, Math.min(10, parseInt(process.env.PROTON_SLOTS || '10', 10) || 10));
+const RUNTIME_DIR = (() => {
+  const raw = (process.env.WIREPROXY_RUNTIME_DIR || '.wireproxy-runtime').trim();
+  return path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), raw);
+})();
+
+const WIREPROXY_EXE = (() => {
+  const raw = (process.env.WIREPROXY_EXE || path.join('bin', 'wireproxy.exe')).trim();
+  return path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), raw);
+})();
+
+const STATE_FILE = path.join(RUNTIME_DIR, '.proton-state.json');
+
+const MAX_SLOTS = IS_WIN
+  ? Math.max(1, Math.min(3, parseInt(process.env.PROTON_SLOTS || '3', 10) || 3))
+  : Math.max(1, Math.min(10, parseInt(process.env.PROTON_SLOTS || '10', 10) || 10));
 const IFACE_PREFIX = (process.env.PROTON_IFACE_PREFIX || 'wgp').trim();
 const BASE_PORT = parseInt(process.env.PROTON_SOCKS_PORT_BASE || '20000', 10) || 20000;
 const ALLOWED_COUNTRIES = (process.env.PROTON_COUNTRIES || '')
@@ -25,12 +40,45 @@ const slots = [];
 const serverCooldown = new Map();
 const serverVideoCooldown = new Map();
 const ipCooldown = new Map();
+let rotationCursor = 0;
 let initialized = false;
 let cleanupHooked = false;
 
 const USE_SUDO_WG = String(process.env.USE_SUDO_WG || '').toLowerCase() === 'true';
 
-function runCmd(cmd, args, timeout = 30000) {
+function loadState() {
+  try {
+    if (!fs.existsSync(STATE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8') || '{}');
+    if (typeof raw.cursor === 'number' && raw.cursor >= 0) {
+      rotationCursor = raw.cursor;
+    }
+    const now = Date.now();
+    if (raw.serverCooldown && typeof raw.serverCooldown === 'object') {
+      for (const [k, exp] of Object.entries(raw.serverCooldown)) {
+        if (exp > now) serverCooldown.set(k, exp);
+      }
+    }
+  } catch (_) {}
+}
+
+function saveState() {
+  try {
+    fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+    const now = Date.now();
+    const sc = {};
+    for (const [k, exp] of serverCooldown.entries()) {
+      if (exp > now) sc[k] = exp;
+    }
+    fs.writeFileSync(
+      STATE_FILE,
+      JSON.stringify({ cursor: rotationCursor, serverCooldown: sc }, null, 2),
+      'utf8'
+    );
+  } catch (_) {}
+}
+
+function runCmd(cmd, args, timeout = 12000) {
   return execFileSync(cmd, args, {
     encoding: 'utf8',
     timeout,
@@ -57,23 +105,28 @@ function isPublicIp(ip) {
   return true;
 }
 
-function getInterfaceIp(iface) {
-  for (let i = 0; i < 3; i++) {
+function getInterfaceIp(ifaceOrPort) {
+  const bin = IS_WIN ? 'curl.exe' : 'curl';
+  for (let i = 0; i < 2; i++) {
     try {
-      const out = runCmd('curl', ['-s', '--max-time', '8', '--interface', iface, 'https://api.ipify.org'], 12000).trim();
+      const args = IS_WIN
+        ? ['-s', '--max-time', '5', '--socks5-hostname', `127.0.0.1:${ifaceOrPort}`, 'https://api.ipify.org']
+        : ['-s', '--max-time', '5', '--interface', ifaceOrPort, 'https://api.ipify.org'];
+      const out = runCmd(bin, args, 7000).trim();
       if (isPublicIp(out)) return out;
-    } catch (_) {}
-    try {
-      execFileSync('sleep', ['1.5'], { stdio: 'ignore', timeout: 4000 });
     } catch (_) {}
   }
   return null;
 }
 
-function isInterfaceHealthy(iface) {
+function isInterfaceHealthy(ifaceOrPort) {
+  const bin = IS_WIN ? 'curl.exe' : 'curl';
   try {
-    const html = runCmd('curl', ['-s', '--max-time', '12', '--interface', iface, 'https://www.youtube.com/'], 16000);
-    if (!html || html.length < 1500) return false;
+    const args = IS_WIN
+      ? ['-s', '--max-time', '7', '--socks5-hostname', `127.0.0.1:${ifaceOrPort}`, 'https://www.youtube.com/']
+      : ['-s', '--max-time', '7', '--interface', ifaceOrPort, 'https://www.youtube.com/'];
+    const html = runCmd(bin, args, 9000);
+    if (!html || html.length < 1000) return false;
     if (/unusual traffic|confirm you.re not a robot/i.test(html)) return false;
     return true;
   } catch (_) {
@@ -88,6 +141,7 @@ function listConfigs() {
   return fs
     .readdirSync(WG_DIR)
     .filter((f) => f.endsWith('.conf') && !regexSlotConf.test(f))
+    .sort()
     .map((fileName) => {
       const fullPath = path.join(WG_DIR, fileName);
       let header = '';
@@ -99,7 +153,7 @@ function listConfigs() {
       const countryMatch = header.match(/#\s*country:\s*([A-Za-z]{2})/i);
 
       const server = (serverMatch && serverMatch[1]) || fileName.replace(/\.conf$/i, '');
-      const country = ((countryMatch && countryMatch[1]) || 'US').toUpperCase();
+      const country = ((countryMatch && countryMatch[1]) || fileName.slice(0, 2) || 'US').toUpperCase();
 
       return { file: fullPath, fileName, server, country };
     })
@@ -109,15 +163,27 @@ function listConfigs() {
 function pickFreeConfig(videoId) {
   const now = Date.now();
   const configs = listConfigs();
-  const available = configs.filter((cfg) => {
-    if ((serverCooldown.get(cfg.server) || 0) > now) return false;
-    if (videoId && (serverVideoCooldown.get(`${cfg.server}|${videoId}`) || 0) > now) return false;
-    if (slots.some((s) => s.busy && s.server === cfg.server)) return false;
-    return true;
-  });
+  if (!configs.length) return null;
 
-  if (!available.length) return null;
-  return available[Math.floor(Math.random() * available.length)];
+  const total = configs.length;
+  for (let offset = 0; offset < total; offset++) {
+    const idx = (rotationCursor + offset) % total;
+    const cfg = configs[idx];
+    if ((serverCooldown.get(cfg.server) || 0) > now) continue;
+    if (videoId && (serverVideoCooldown.get(`${cfg.server}|${videoId}`) || 0) > now) continue;
+    if (total > 1 && slots.some((s) => s.busy && s.server === cfg.server)) continue;
+
+    rotationCursor = (idx + 1) % total;
+    saveState();
+    return cfg;
+  }
+
+  // Fallback when only 1 config exists and no slot is busy on it
+  if (total === 1 && !slots.some((s) => s.busy)) {
+    return configs[0];
+  }
+
+  return null;
 }
 
 function stopGost(slot) {
@@ -132,7 +198,63 @@ function stopGost(slot) {
   }
 }
 
+function stopWinWireproxy(slot) {
+  if (slot.wpProc) {
+    try {
+      slot.wpProc.kill('SIGTERM');
+    } catch (_) {}
+    try {
+      slot.wpProc.kill('SIGKILL');
+    } catch (_) {}
+    slot.wpProc = null;
+  }
+}
+
 async function bringUpSlot(slot, cfg) {
+  if (IS_WIN) {
+    if (!cfg || !cfg.file) {
+      throw new Error('no available WireGuard .conf file in config dir');
+    }
+    fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+    const slotCfgPath = path.join(RUNTIME_DIR, `slot_${slot.slotIdx}.conf`);
+    slot.slotCfgPath = slotCfgPath;
+
+    stopWinWireproxy(slot);
+    await sleep(250);
+
+    const content = `WGConfig = ${cfg.file}\r\n[Socks5]\r\nBindAddress = 127.0.0.1:${slot.port}\r\n`;
+    fs.writeFileSync(slotCfgPath, content, 'ascii');
+
+    if (!fs.existsSync(WIREPROXY_EXE)) {
+      throw new Error(`wireproxy.exe not found at ${WIREPROXY_EXE}`);
+    }
+
+    slot.wpProc = spawn(WIREPROXY_EXE, ['-c', slotCfgPath], {
+      cwd: process.cwd(),
+      stdio: 'ignore',
+      windowsHide: true,
+      detached: false,
+    });
+    slot.wpProc.on('error', () => {});
+
+    await sleep(1500);
+
+    const ip = getInterfaceIp(slot.port);
+    const now = Date.now();
+    if (!ip) {
+      throw new Error(`socks ip none on 127.0.0.1:${slot.port} (${cfg.fileName})`);
+    }
+    if ((ipCooldown.get(ip) || 0) > now || !isInterfaceHealthy(slot.port)) {
+      throw new Error(`unhealthy exit on port ${slot.port} (${ip})`);
+    }
+
+    slot.server = cfg.server;
+    slot.country = cfg.country || 'AUTO';
+    slot.ip = ip;
+    slot.socks = `socks5://127.0.0.1:${slot.port}`;
+    return;
+  }
+
   const slotConfPath = path.join(WG_DIR, `${slot.iface}.conf`);
   fs.copyFileSync(cfg.file, slotConfPath);
 
@@ -171,6 +293,23 @@ async function bringUpSlot(slot, cfg) {
 }
 
 function bringDownSlot(slot) {
+  if (IS_WIN) {
+    const totalConfigs = listConfigs().length;
+    if (totalConfigs > 1) {
+      if (slot.ip) ipCooldown.set(slot.ip, Date.now() + 5 * 60 * 1000);
+      if (slot.server) {
+        serverCooldown.set(slot.server, Date.now() + 5 * 60 * 1000);
+        saveState();
+      }
+    }
+    slot.server = null;
+    slot.country = null;
+    slot.ip = null;
+    slot.socks = null;
+    slot.busy = false;
+    return;
+  }
+
   stopGost(slot);
   try {
     wgCmd(['down', slot.iface], 20000);
@@ -183,6 +322,7 @@ function bringDownSlot(slot) {
 
   if (slot.server) serverCooldown.set(slot.server, Date.now() + 5 * 60 * 1000);
   if (slot.ip) ipCooldown.set(slot.ip, Date.now() + 10 * 60 * 1000);
+  saveState();
 
   slot.server = null;
   slot.country = null;
@@ -193,6 +333,8 @@ function bringDownSlot(slot) {
 
 function ensureInit() {
   if (initialized) return;
+  loadState();
+
   if (!fs.existsSync(WG_DIR)) {
     throw new Error(`Proton config folder not found: ${WG_DIR}`);
   }
@@ -212,11 +354,16 @@ function ensureInit() {
       socks: null,
       busy: false,
       gostProc: null,
+      wpProc: null,
+      slotCfgPath: path.join(RUNTIME_DIR, `slot_${i}.conf`),
+      retryAfter: 0,
     });
   }
 
   initialized = true;
-  console.log(`[PROTON] Ready | slots=${MAX_SLOTS} | configs=${configs.length} | dir=${WG_DIR}`);
+  console.log(
+    `[PROTON] Ready | slots=${MAX_SLOTS} | mode=${IS_WIN ? 'wireproxy-win32' : 'wg-gost-linux'} | configs=${configs.length} | dir=${WG_DIR}`
+  );
 
   if (!cleanupHooked) {
     cleanupHooked = true;
@@ -228,27 +375,33 @@ function ensureInit() {
 
 async function lease(botName = 'bot', videoId = '') {
   ensureInit();
+  const totalConfigs = listConfigs().length;
+  const maxAttempts = totalConfigs <= 1 ? 4 : 15;
 
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const slot = slots.find((s) => !s.busy);
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const nowMs = Date.now();
+    const slot = slots.find((s) => !s.busy && (!s.retryAfter || s.retryAfter <= nowMs));
     if (!slot) {
-      await sleep(1500);
+      await sleep(600);
       continue;
     }
 
     const cfg = pickFreeConfig(videoId);
     if (!cfg) {
-      await sleep(1500);
+      await sleep(600);
       continue;
     }
 
     slot.busy = true;
     try {
       await bringUpSlot(slot, cfg);
-      if (videoId) {
-        serverVideoCooldown.set(`${slot.server}|${videoId}`, Date.now() + IP_VID_COOLDOWN_MS);
+      slot.retryAfter = 0;
+      if (videoId && totalConfigs > 1) {
+        serverVideoCooldown.set(`${cfg.server}|${videoId}`, Date.now() + IP_VID_COOLDOWN_MS);
       }
-      console.log(`[PROTON] ${botName} -> slot=${slot.slotIdx} (${slot.iface}) server=${slot.server} ip=${slot.ip} country=${slot.country} socks=${slot.socks}`);
+      console.log(
+        `[PROTON] ${botName} -> slot=${slot.slotIdx} (${slot.iface}) server=${slot.server} ip=${slot.ip} country=${slot.country} socks=${slot.socks}`
+      );
       return {
         slotIdx: slot.slotIdx,
         iface: slot.iface,
@@ -258,12 +411,16 @@ async function lease(botName = 'bot', videoId = '') {
         socks: slot.socks,
       };
     } catch (err) {
-      if (/private ip/i.test(err.message) && cfg?.server) {
-        serverCooldown.set(cfg.server, Date.now() + 12 * 3600 * 1000);
+      if (cfg?.server && totalConfigs > 1) {
+        serverCooldown.set(cfg.server, Date.now() + 15 * 60 * 1000);
+        saveState();
       }
-      console.warn(`[PROTON] slot=${slot.slotIdx} failed for ${cfg.server}: ${err.message}`);
+      slot.retryAfter = Date.now() + 1500;
+      console.warn(
+        `[PROTON] slot=${slot.slotIdx} failed for ${cfg?.server || 'none'} (attempt ${attempt + 1}/${maxAttempts}): ${err.message}`
+      );
       bringDownSlot(slot);
-      await sleep(700);
+      await sleep(300);
     }
   }
 
@@ -279,6 +436,7 @@ function release(slotIdx) {
 function cleanupAll() {
   for (const slot of slots) {
     bringDownSlot(slot);
+    if (IS_WIN) stopWinWireproxy(slot);
   }
 }
 

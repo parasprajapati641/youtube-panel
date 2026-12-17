@@ -216,8 +216,9 @@ function buildFingerprint(botName, opts = {}) {
   const seed = hashSeed(seedStr);
   const detectedMajor = detectChromeMajor();
 
-  const isMobile = (seed[0] % 10) < 6;
-  const mobilePlatform = isMobile ? (seed[1] % 3 === 0 ? 'ios' : 'android') : null;
+  const allowMobile = opts.allowMobile === true || process.env.FP_ALLOW_MOBILE === 'true';
+  const isMobile = allowMobile && (seed[0] % 10) < 3;
+  const mobilePlatform = isMobile ? 'android' : null;
 
   let browserBrand, engine, channel, chBrand, userAgent;
   let viewport, deviceScaleFactor, platform, uaPlatform, maxTouchPoints, isMobileFlag, hasTouch;
@@ -226,20 +227,19 @@ function buildFingerprint(botName, opts = {}) {
   let webgl;
 
   if (isMobile) {
-    const devPool = MOBILE_DEVICES[mobilePlatform];
+    const devPool = MOBILE_DEVICES.android;
     const dev = devPool[seed[2] % devPool.length];
-    const isIOS = mobilePlatform === 'ios';
 
-    browserBrand = isIOS ? 'Apple Safari' : 'Google Chrome';
-    engine = isIOS ? 'webkit' : 'chromium';
-    channel = isIOS ? null : 'chrome';
-    chBrand = isIOS ? 'Safari' : 'Google Chrome';
+    browserBrand = 'Google Chrome';
+    engine = 'chromium';
+    channel = 'chrome';
+    chBrand = 'Google Chrome';
 
     userAgent = buildMobileUA(dev, seed, detectedMajor);
     viewport = { width: dev.w, height: dev.h };
     deviceScaleFactor = dev.dpr;
-    platform = PLATFORMS[mobilePlatform].platform;
-    uaPlatform = PLATFORMS[mobilePlatform].uaPlatform;
+    platform = PLATFORMS.android.platform;
+    uaPlatform = PLATFORMS.android.uaPlatform;
     maxTouchPoints = 5;
     isMobileFlag = true;
     hasTouch = true;
@@ -255,7 +255,7 @@ function buildFingerprint(botName, opts = {}) {
     outerWidth = dev.w;
     outerHeight = dev.h;
 
-    const wg = WEBGL_BY_OS[mobilePlatform];
+    const wg = WEBGL_BY_OS.android;
     webgl = wg[seed[3] % wg.length];
     hardwareConcurrency = [4, 6, 8][seed[4] % 3];
     deviceMemory = [4, 6, 8][seed[5] % 3];
@@ -266,13 +266,16 @@ function buildFingerprint(botName, opts = {}) {
     channel = 'chrome';
     chBrand = 'Google Chrome';
 
-    const screenPool = platKey === 'mac'
-      ? REAL_DESKTOP_SCREENS.filter((s) => s.taskbar === 25)
-      : REAL_DESKTOP_SCREENS.filter((s) => s.taskbar === 40);
+    const screenPool =
+      platKey === 'mac'
+        ? REAL_DESKTOP_SCREENS.filter((s) => s.taskbar === 25)
+        : REAL_DESKTOP_SCREENS.filter((s) => s.taskbar === 40);
     const chosenScreen = screenPool[seed[1] % screenPool.length];
 
     viewport = { width: chosenScreen.viewW, height: chosenScreen.viewH };
-    if (opts.lowMem || process.env.LOW_MEMORY === 'true') viewport = { width: 1280, height: 720 };
+    if (opts.lowMem || process.env.LOW_MEMORY === 'true') {
+      viewport = { width: 1280, height: 720 };
+    }
 
     deviceScaleFactor = platKey === 'mac' ? 2 : 1;
     platform = PLATFORMS[platKey].platform;
@@ -305,12 +308,17 @@ function buildFingerprint(botName, opts = {}) {
   const locale = (opts.proxyGeo && opts.proxyGeo.locale) || geo.locale;
   const languages = geo.languages;
 
-  const canvasNoise = { r: (seed[7] % 3) - 1, g: (seed[8] % 3) - 1, b: (seed[9] % 3) - 1 };
+  const canvasNoise = {
+    r: (seed[7] % 3) - 1,
+    g: (seed[8] % 3) - 1,
+    b: (seed[9] % 3) - 1,
+  };
   const audioNoise = ((seed[10] % 50) + 1) * 0.0000001;
   const rectNoise = (seed[11] % 3) * 0.05;
 
   const chromeMajor = String(detectedMajor);
-  const volumeLevel = Number((0.25 + ((seed[28] % 75) / 100)).toFixed(2));
+  const volumeLevel = Number((0.25 + (seed[28] % 75) / 100).toFixed(2));
+  const playbackRate = [1, 1, 1, 1.25, 1.5][seed[30] % 5];
   const persona = ['watcher', 'skipper', 'scroller', 'searcher'][seed[29] % 4];
 
   const behaviour = {
@@ -361,6 +369,7 @@ function buildFingerprint(botName, opts = {}) {
     rectNoise,
     chromeMajor,
     volumeLevel,
+    playbackRate,
     behaviour,
     screen,
     outerWidth,
@@ -675,20 +684,64 @@ async function simulateHumanBehavior(page, botNameOrFp = 'bot', behaviour = {}) 
 
   console.log(`[HUMAN] [${botName}] start (steps=${mouseSteps} pause=${pause} scroll=${scrollSteps}/${scrollDepth})`);
 
+  if (!page || page.isClosed()) {
+    console.log(`[HUMAN] [${botName}] done`);
+    return;
+  }
+
+  // Initial human mouse jitter
   for (let step = 0; step < 4; step++) {
+    if (page.isClosed()) break;
     const targetX = Math.floor(Math.random() * Math.max(120, vp.width - 150)) + 75;
     const targetY = Math.floor(Math.random() * Math.max(120, vp.height - 150)) + 75;
-    await page.mouse.move(targetX, targetY, { steps: mouseSteps }).catch(() => {});
-    await page.waitForTimeout(pause + Math.floor(Math.random() * 400)).catch(() => {});
+    await page.mouse.move(targetX, targetY, { steps: Math.max(4, Math.floor(mouseSteps / 2)) }).catch(() => {});
+    await new Promise((r) => setTimeout(r, pause + Math.floor(Math.random() * 400))).catch(() => {});
   }
 
-  const perStep = Math.floor(scrollDepth / scrollSteps);
+  // 1. Random Volume & Mute Check (40% chance)
+  if (!page.isClosed() && Math.random() < 0.4) {
+    await page
+      .evaluate(() => {
+        const video = document.querySelector('video');
+        if (!video) return;
+        const isAd = !!document.querySelector('.ad-showing, .ytp-ad-player-overlay');
+        if (isAd) return;
+        video.volume = Math.max(0.1, Math.min(1.0, Number(Math.random().toFixed(2))));
+        if (Math.random() > 0.8) {
+          video.muted = !video.muted;
+        }
+      })
+      .catch(() => {});
+    await new Promise((r) => setTimeout(r, 800 + Math.random() * 1000)).catch(() => {});
+  }
+
+  // 2. Settings Icon Click Simulation (Quality Check - 15% chance)
+  if (!page.isClosed() && Math.random() < 0.15) {
+    await page
+      .evaluate(() => {
+        const settingsBtn =
+          document.querySelector('.ytp-settings-button') ||
+          document.querySelector('ytd-watch-flexy ytd-menu-renderer #menu-button');
+        if (settingsBtn && settingsBtn.offsetParent !== null) {
+          settingsBtn.click();
+        }
+      })
+      .catch(() => {});
+    await new Promise((r) => setTimeout(r, 2000)).catch(() => {});
+    await page.keyboard.press('Escape').catch(() => {});
+    await new Promise((r) => setTimeout(r, 500)).catch(() => {});
+  }
+
+  // 3. Scrolling Pattern
+  const perStep = Math.floor(scrollDepth / Math.max(1, scrollSteps));
   for (let s = 0; s < scrollSteps; s++) {
+    if (page.isClosed()) break;
     await page.evaluate((y) => window.scrollBy({ top: y, behavior: 'smooth' }), perStep).catch(() => {});
-    await page.waitForTimeout(600 + Math.floor(Math.random() * 700)).catch(() => {});
+    await new Promise((r) => setTimeout(r, 600 + Math.floor(Math.random() * 700))).catch(() => {});
   }
 
-  if (Math.random() < (b.likeProb || 0)) {
+  // 4. Optional Like & Leave Scroll-Back
+  if (!page.isClosed() && Math.random() < Math.min(0.25, b.likeProb || 0.1)) {
     try {
       await page.evaluate(() => {
         const likeBtn = document.querySelector('like-button-view-model button, #segmented-like-button button');
@@ -696,6 +749,11 @@ async function simulateHumanBehavior(page, botNameOrFp = 'bot', behaviour = {}) 
       });
       console.log(`[HUMAN] [${botName}] liked`);
     } catch (_) {}
+  }
+
+  if (!page.isClosed() && Math.random() < 0.3) {
+    await humanScroll(page, -400).catch(() => {});
+    await new Promise((r) => setTimeout(r, 1200 + Math.floor(Math.random() * 900))).catch(() => {});
   }
 
   console.log(`[HUMAN] [${botName}] done`);
